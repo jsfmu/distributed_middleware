@@ -22,6 +22,7 @@ from distributed_routing import (
 )
 
 from gossip import start_gossip
+from election import LeaderElection
 
 HEARTBEAT_TIMEOUT = 30
 HEALTH_CHECK_INTERVAL = 1
@@ -72,6 +73,38 @@ NODE_ID = "middleware-8000"
 # Known middleware peers (separate from the worker registry)
 peer_registry = PeerRegistry()
 
+def broadcast_leader_announcement(message):
+    for peer in peer_registry.get_all_peers():
+        if peer.get("status") != "healthy":
+            continue
+
+        try:
+            response = requests.post(
+                f"http://{peer['host']}:{peer['port']}/election/announce",
+                json=message,
+                timeout=1
+            )
+
+            if not response.ok:
+                print(
+                    f"[ELECTION ANNOUNCE REJECTED] "
+                    f"peer={peer['node_id']} "
+                    f"status={response.status_code}"
+                )
+
+        except requests.RequestException as exc:
+            print(
+                f"[ELECTION SEND FAILED] "
+                f"peer={peer['node_id']}: {exc}"
+            )
+
+
+leader_election = LeaderElection(
+    lambda: NODE_ID,
+    peer_registry,
+    on_announcement=broadcast_leader_announcement
+)
+
 # Versioned worker state used for distributed replication
 replicated_registry = VersionedWorkerRegistry(NODE_ID)
 
@@ -91,12 +124,18 @@ received_gossip_lock = threading.Lock()
 
 @app.get("/health")
 def health():
+
+    election = leader_election.status()
+
     return jsonify({
         "status": "healthy",
         "service": "middleware",
         "node_id": NODE_ID,
         "routing_policy": ROUTING_POLICY,
-        "peer_count": peer_registry.get_peer_count()
+        "peer_count": peer_registry.get_peer_count(),
+        "leader_id": election["leader_id"],
+        "election_phase": election["phase"],
+        "election_term": election["term"],
     })
 
 # ----------------------------------------------------------------------
@@ -167,6 +206,61 @@ def list_workers():
     })
 
 # ----------------------------------------------------------------------
+# Leader Election
+# ----------------------------------------------------------------------
+
+@app.get("/election/status")
+def election_status():
+    return jsonify(leader_election.status()), 200
+
+
+@app.post("/election/announce")
+def receive_election_announcement():
+    result, state = leader_election.receive_announcement(
+        request.get_json(silent=True)
+    )
+
+    if result in ("accepted", "stale", "duplicate"):
+        code = 200
+    elif result == "invalid":
+        code = 400
+    else:
+        code = 409
+
+    return jsonify({
+        "result": result,
+        "election": state
+    }), code
+
+
+@app.get("/election/coordination")
+def election_coordination():
+    state = leader_election.status()
+
+    if state["phase"] != "active":
+        return jsonify({
+            "error": "election in progress",
+            "election": state
+        }), 503
+
+    if state["role"] != "leader":
+        return jsonify({
+            "error": "not leader",
+            "election": state
+        }), 409
+
+    replica = replicated_registry.replication_snapshot()
+
+    return jsonify({
+        "leader_id": state["leader_id"],
+        "operation": "read_only_cluster_diagnostic",
+        "local_worker_count": replica["local_count"],
+        "fresh_remote_worker_count": replica["fresh_remote_count"],
+        "eligible_nodes": state["eligible_nodes"]
+    }), 200
+
+
+# ----------------------------------------------------------------------
 # Middleware Peer Communication
 # ----------------------------------------------------------------------
 
@@ -181,11 +275,15 @@ def list_peers():
     """
 
     peers = peer_registry.get_all_peers()
+    election = leader_election.status()
 
     return jsonify({
         "node_id": NODE_ID,
         "count": len(peers),
-        "peers": peers
+        "peers": peers,
+        "leader_id": election["leader_id"],
+        "election_phase": election["phase"],
+        "election_term": election["term"],
     }), 200
 
 
@@ -1256,6 +1354,8 @@ if __name__ == "__main__":
         HEARTBEAT_TIMEOUT,
         HEALTH_CHECK_INTERVAL
     )
+
+    leader_election.start()
 
     start_peer_discovery(
         local_host=args.host,
