@@ -52,3 +52,9 @@ results/
 
 # Multi-node scripts (pid files)
 run/
+
+# SQLite persistence
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/*.db-journal
