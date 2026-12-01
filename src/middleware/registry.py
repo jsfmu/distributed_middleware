@@ -195,7 +195,7 @@ class VersionedWorkerRegistry(ReplicatedWorkerRegistry):
     Remote records are reconciled through Joseph's resolver.
     """
 
-    def __init__(self, node_id, remote_ttl=45):
+    def __init__(self, node_id, remote_ttl=45, persistence_store=None):
         super().__init__(node_id)
 
         # Track versions independently for each local worker.
@@ -211,6 +211,16 @@ class VersionedWorkerRegistry(ReplicatedWorkerRegistry):
         self._unverified_remote_keys = set()
 
         self.remote_ttl = remote_ttl
+
+        if (
+            persistence_store is not None
+            and getattr(persistence_store, "node_id", None) != self.node_id
+        ):
+            raise ValueError(
+                "persistence store belongs to another node"
+            )
+
+        self._persistence_store = persistence_store
 
     @staticmethod
     def validate_version(version):
@@ -268,7 +278,66 @@ class VersionedWorkerRegistry(ReplicatedWorkerRegistry):
             "deleted": False
         }
 
+    def _mutate_durably(self, mutation, *args):
+        """Keep registry state consistent with SQLite writes."""
+
+        with self._lock:
+            if self._persistence_store is None:
+                return mutation(*args)
+
+            fields = (
+                "_local",
+                "_remote",
+                "_tombstones",
+                "_last_local_versions",
+                "_last_local_heartbeats",
+                "_remote_updated_at",
+                "_pending_local_recovery",
+                "_unverified_remote_keys"
+            )
+
+            previous = {
+                name: copy.deepcopy(getattr(self, name))
+                for name in fields
+            }
+
+            previous_snapshot = self.export_persistent_state()
+
+            try:
+                result = mutation(*args)
+                next_snapshot = self.export_persistent_state()
+
+                if next_snapshot != previous_snapshot:
+                    self._persistence_store.save_snapshot(
+                        next_snapshot
+                    )
+
+                return result
+
+            except Exception:
+                for name, value in previous.items():
+                    setattr(self, name, value)
+
+                raise
+
     def sync_local_workers(self, workers):
+        """Synchronize local workers with durable persistence."""
+
+        return self._mutate_durably(
+            self._sync_local_workers_in_memory,
+            workers
+        )
+
+    def apply_remote(self, worker):
+        """Apply remote updates with durable persistence."""
+
+        return self._mutate_durably(
+            self._apply_remote_in_memory,
+            worker
+        )
+
+
+    def _sync_local_workers_in_memory(self, workers):
         """
         Synchronize authoritative local worker state.
 
@@ -339,7 +408,7 @@ class VersionedWorkerRegistry(ReplicatedWorkerRegistry):
                     "version": self._new_version(worker_id)
                 }
 
-    def apply_remote(self, worker):
+    def _apply_remote_in_memory(self, worker):
         """
         Apply a remote ownership claim using
         replication.resolve_update().
