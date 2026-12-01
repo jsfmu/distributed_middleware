@@ -206,6 +206,10 @@ class VersionedWorkerRegistry(ReplicatedWorkerRegistry):
         self._remote_updated_at = {}
         self._tombstones = {}
 
+        # Track restored workers that have not yet been verified by the owner.
+        self._pending_local_recovery = {}
+        self._unverified_remote_keys = set()
+
         self.remote_ttl = remote_ttl
 
     @staticmethod
@@ -282,6 +286,7 @@ class VersionedWorkerRegistry(ReplicatedWorkerRegistry):
                 record = self._local_record(worker)
                 worker_id = record["worker_id"]
                 seen.add(worker_id)
+                self._pending_local_recovery.pop(worker_id, None)
 
                 old = self._local.get(worker_id)
                 heartbeat = worker.get("last_heartbeat")
@@ -421,6 +426,7 @@ class VersionedWorkerRegistry(ReplicatedWorkerRegistry):
                 )
 
                 self._tombstones[key] = accepted
+                self._unverified_remote_keys.discard(key)
 
                 return "deleted"
 
@@ -428,6 +434,7 @@ class VersionedWorkerRegistry(ReplicatedWorkerRegistry):
             self._tombstones.pop(key, None)
 
             self._remote_updated_at[key] = time.time()
+            self._unverified_remote_keys.discard(key)
 
             # Preserve the existing registry result names
             # for ordinary accepted updates.
@@ -470,7 +477,11 @@ class VersionedWorkerRegistry(ReplicatedWorkerRegistry):
         with self._lock:
             records = (
                 list(self._local.values())
-                + list(self._remote.values())
+                + [
+                    record
+                    for key, record in self._remote.items()
+                    if key not in self._unverified_remote_keys
+                ]
                 + list(self._tombstones.values())
             )
 
@@ -509,9 +520,9 @@ class VersionedWorkerRegistry(ReplicatedWorkerRegistry):
                 copy.deepcopy(self._remote[key])
                 for key in self._remote
                 if (
-                    now - self._remote_updated_at.get(
-                        key, 0
-                    ) <= self.remote_ttl
+                    key in self._remote_updated_at
+                    and now - self._remote_updated_at[key]
+                    <= self.remote_ttl
                 )
             ]
 
@@ -578,3 +589,165 @@ class VersionedWorkerRegistry(ReplicatedWorkerRegistry):
             "resolved_remote_workers": resolved_remote_workers,
             "conflicting_worker_ids": conflicting_worker_ids
         }
+
+    def export_persistent_state(self):
+        """Export durable registry state."""
+        with self._lock:
+            local = {
+                **self._pending_local_recovery,
+                **self._local
+            }
+
+            key = lambda r: (
+                r["owner"],
+                r["worker_id"]
+            )
+
+            return {
+                "node_id": self.node_id,
+                "local_workers": sorted(
+                    copy.deepcopy(list(local.values())),
+                    key=key
+                ),
+                "remote_workers": sorted(
+                    copy.deepcopy(list(self._remote.values())),
+                    key=key
+                ),
+                "tombstones": sorted(
+                    copy.deepcopy(list(self._tombstones.values())),
+                    key=key
+                ),
+                "last_local_versions": copy.deepcopy(
+                    self._last_local_versions
+                )
+            }
+
+    def restore_persistent_state(self, state):
+        """Restore records without trusting old health state."""
+        if (
+            not isinstance(state, dict)
+            or state.get("node_id") != self.node_id
+        ):
+            raise ValueError("snapshot node_id does not match registry")
+
+        fields = (
+            "local_workers",
+            "remote_workers",
+            "tombstones"
+        )
+
+        if any(
+            not isinstance(state.get(field), list)
+            for field in fields
+        ):
+            raise ValueError("snapshot worker sections must be lists")
+
+        versions = state.get("last_local_versions")
+
+        if not isinstance(versions, dict):
+            raise ValueError(
+                "last_local_versions must be a dictionary"
+            )
+
+        for worker_id, version in versions.items():
+            if (
+                not isinstance(worker_id, str)
+                or not worker_id.strip()
+            ):
+                raise ValueError("invalid version counter worker ID")
+
+            replication.validate_version(version)
+
+        pending = {}
+        remote = {}
+        tombstones = {}
+        all_keys = set()
+
+        for section in fields:
+            for item in state[section]:
+                if not isinstance(item, dict):
+                    raise ValueError("worker records must be dictionaries")
+
+                worker_id = self._get_worker_id(item)
+                owner = item.get("owner")
+
+                if (
+                    not isinstance(owner, str)
+                    or not owner.strip()
+                ):
+                    raise ValueError("worker owner must be non-empty")
+
+                if (
+                    section == "local_workers"
+                    and owner != self.node_id
+                ):
+                    raise ValueError("invalid local worker ownership")
+
+                if (
+                    section == "remote_workers"
+                    and owner == self.node_id
+                ):
+                    raise ValueError("invalid remote worker ownership")
+
+                if item.get("deleted") is not (
+                    section == "tombstones"
+                ):
+                    raise ValueError("invalid record deletion flag")
+
+                version = replication.validate_version(
+                    item.get("version")
+                )
+
+                key = (owner, worker_id)
+
+                if key in all_keys:
+                    raise ValueError("duplicate worker record")
+
+                all_keys.add(key)
+
+                if (
+                    owner == self.node_id
+                    and versions.get(worker_id, -1) < version
+                ):
+                    raise ValueError(
+                        "local version counter is behind saved record"
+                    )
+
+                record = copy.deepcopy(item)
+
+                if section == "local_workers":
+                    pending[worker_id] = record
+                elif section == "remote_workers":
+                    remote[key] = record
+                else:
+                    tombstones[key] = record
+
+        with self._lock:
+            if (
+                self._local
+                or self._remote
+                or self._tombstones
+                or self._last_local_versions
+                or self._pending_local_recovery
+            ):
+                raise ValueError(
+                    "restore requires an empty registry"
+                )
+
+            self._pending_local_recovery = pending
+            self._local = {}
+            self._remote = remote
+            self._tombstones = tombstones
+
+            self._last_local_versions = copy.deepcopy(versions)
+            self._last_local_heartbeats = {}
+            self._remote_updated_at = {}
+            self._unverified_remote_keys = set(remote)
+
+    def pending_local_recovery(self):
+        """Return local workers awaiting re-registration."""
+        with self._lock:
+            return copy.deepcopy([
+                self._pending_local_recovery[key]
+                for key in sorted(self._pending_local_recovery)
+            ])
