@@ -337,10 +337,12 @@ def recovery_summary():
     )
 
     state.update(status)
-    state["recovery_complete"] = (
-        not status["pending_local"]
-        and (not status["unverified_remote"] or grace_expired)
+    # After the grace period, a pending worker has either re-registered
+    # here or moved to another middleware. Either way, stop waiting for it.
+    state["recovery_complete"] = grace_expired or (
+        not status["pending_local"] and not status["unverified_remote"]
     )
+    state["grace_expired"] = grace_expired
     return state
 
 

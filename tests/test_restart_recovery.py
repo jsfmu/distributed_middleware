@@ -144,6 +144,65 @@ class TestMiddlewareRecovery(RestartHarness):
         self.assertTrue(status["recovery_complete"])
         self.assertIn("worker-1", status["reverified_workers"])
 
+    def test_recovery_completes_after_grace_when_worker_moved(self):
+        middleware.recover_from_disk(self.db)
+        self.register()
+        middleware.worker_registry.clear()
+        middleware.recover_from_disk(self.db)
+
+        # worker-1 failed over to another middleware and never comes back
+        self.assertFalse(self.client.get("/recovery/status").get_json()["recovery_complete"])
+        middleware.recovery_state["restored_at"] -= middleware.replicated_registry.remote_ttl + 1
+        status = self.client.get("/recovery/status").get_json()
+        self.assertTrue(status["grace_expired"])
+        self.assertTrue(status["recovery_complete"])
+
+
+class TestDuplicateAndOwnership(RestartHarness):
+    def test_duplicate_registration_keeps_one_record(self):
+        reg = self.start()
+        reg.sync_local_workers([worker()])
+        reg.sync_local_workers([worker(), worker()])   # same ID twice
+        ids = [w["worker_id"] for w in reg.replication_snapshot()["local_workers"]]
+        self.assertEqual(ids, ["worker-1"])
+
+    def test_peer_cannot_claim_our_worker(self):
+        reg = self.start()
+        reg.sync_local_workers([worker()])
+        reg = self.start()                               # restart
+        forged = remote(worker_id="worker-1", version=999, owner=NODE)
+        self.assertEqual(reg.apply_remote(forged), "ignored")
+        self.assertEqual(reg.replication_snapshot()["remote_workers"], [])
+
+    def test_wrong_node_database_rejected(self):
+        self.start().sync_local_workers([worker()])
+        with self.assertRaises(ValueError):
+            PersistentRegistryStore(self.db, "middleware-2")
+
+
+class TestRejoinAndPeerDown(RestartHarness):
+    def test_rejoin_picks_up_changes_made_while_down(self):
+        reg = self.start()
+        reg.apply_remote(remote(worker_id="worker-3", version=4))
+        reg = self.start()                               # was down
+        # While down, worker-3 advanced and worker-4 was added
+        reg.apply_remote_batch([remote(worker_id="worker-3", version=9),
+                                remote(worker_id="worker-4", version=1)])
+        versions = {w["worker_id"]: w["version"]
+                    for w in reg.replication_snapshot()["remote_workers"]}
+        self.assertEqual(versions, {"worker-3": 9, "worker-4": 1})
+        self.assertEqual(reg.recovery_status()["unverified_remote"], [])
+
+    def test_recovery_completes_when_a_peer_never_returns(self):
+        reg = self.start()
+        reg.apply_remote(remote(owner="middleware-3"))
+        reg = self.start()
+        # middleware-3 is never heard from again: its record is not routable,
+        # but this node keeps serving its own workers
+        self.assertEqual(reg.replication_snapshot()["fresh_remote_workers"], [])
+        reg.sync_local_workers([worker()])
+        self.assertEqual(len(reg.replication_snapshot()["local_workers"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
