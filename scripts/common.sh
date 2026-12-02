@@ -5,6 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOG_DIR="$ROOT/logs"
 RUN_DIR="$ROOT/run"
 mkdir -p "$LOG_DIR" "$RUN_DIR"
+DATA_DIR="${DATA_DIR:-$ROOT/data}"
 
 PYTHON="${PYTHON:-python3}"
 HOST="127.0.0.1"
