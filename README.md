@@ -1,65 +1,404 @@
 # Distributed Middleware for AI Inference
 
-A distributed middleware system for managing AI inference workers, resource discovery, load-aware request routing, and worker failure detection.
+A Python/Flask prototype of a distributed middleware layer for simulated AI inference. The system discovers workers, routes model requests, detects failures, shares versioned worker state between middleware nodes, and elects an advisory coordination leader.
 
-The project is implemented in Python using Flask and simulates inference workloads to evaluate distributed scheduling and fault-tolerance mechanisms.
+The project is a **local distributed-systems simulation**, not a production inference platform. Inference workers simulate processing delay rather than running a real language model. The architecture demonstrates resource discovery and allocation, failure detection, gossip, versioned replication and eventual consistency, advisory leader election, and the cost of durable state storage.
 
 ## 1. Overview
 
-The system consists of three main components:
-
-- **Client:** Submits inference requests to the middleware.
-- **Middleware:** Registers workers, discovers compatible resources, monitors worker health, and routes requests.
-- **Worker:** Processes simulated inference requests and periodically reports resource and load information.
-
-The middleware separates clients from workers, allowing inference requests to be routed based on model availability, current load, and advertised processing capacity.
-
-## 2. System Architecture
+A client sends an inference request to any middleware node. That node finds healthy workers advertising the requested model and forwards the request according to the selected routing policy. Workers register with a middleware node, send heartbeats, and can reconnect to another middleware node if necessary.
 
 ```text
-                      +------------------+
-                      |      Client      |
-                      +---------+--------+
-                                |
-                         POST /infer
-                                |
-                                v
-                      +------------------+
-                      |    Middleware    |
-                      |                  |
-                      | Worker Registry  |
-                      | Resource Lookup  |
-                      | Failure Detector |
-                      | Routing Policies |
-                      +---------+--------+
-                                |
-                  Select compatible,
-                    healthy worker
-                                |
-              +-----------------+-----------------+
-              |                 |                 |
-              v                 v                 v
-       +-------------+   +-------------+   +-------------+
-       |  Worker 1   |   |  Worker 2   |   |  Worker 3   |
-       | Capacity: 8 |   | Capacity: 4 |   | Capacity: 2 |
-       +-------------+   +-------------+   +-------------+
-              |                 |                 |
-              +-----------------+-----------------+
-                                |
-                       Inference responses
+                      Client
+                         |
+                  POST /infer
+                         |
+               +---------v---------+
+               |   Middleware 1    |<--------+
+               |      :8000        |         |
+               +---------+---------+         |
+                         |                   |
+                peer discovery, gossip,      |
+                versioned replication,       |
+                advisory leader election     |
+                         |                   |
+            +------------+------------+      |
+            |                         |      |
+   +--------v--------+       +--------v-------+-+
+   |  Middleware 2   |       |  Middleware 3    |
+   |      :8001      |<----->|      :8002       |
+   +-----------------+       +------------------+
+            |                         |
+            +------------+------------+
+                         |
+            Eligible local / remote workers
+                         |
+          +--------------+--------------+
+          |              |              |
+      Worker 1       Worker 2       Worker 3
+       :9101          :9102          :9103
 ```
 
-Workers register with middleware at startup and periodically send heartbeat messages containing their current resource metrics.
+Each middleware node maintains **its own local worker registry, versioned remote worker records, and peer-health state**. Workers preferentially register with one middleware node, can switch registration targets after failures, and send periodic heartbeats. Middleware nodes exchange worker metadata through gossip, not through a central database.
 
-When a client submits an inference request, middleware:
+Remote worker routing is **opt-in**: start middleware with `--distributed-routing` to consider trusted, fresh remote worker records. The registry uses **eventual consistency**, not a strongly consistent shared database.
 
-1. Identifies workers supporting the requested model.
-2. Filters out unavailable workers.
-3. Determines which routing policy to use.
-4. Selects a compatible worker.
-5. Forwards the request and returns its response.
+**Typical request path:** client -> any healthy middleware -> select a compatible eligible local/remote worker -> simulated inference -> response. An advisory leader provides coordination diagnostics, but inference forwarding does not depend on a single leader.
 
-## 3. Project Structure
+## 2. Implemented Features
+
+| Component                         | Function                                                                                                                                              |
+| --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Worker registration and discovery | Records worker ID, address, supported models, capacity, and metadata; selects model-compatible workers.                                               |
+| Heartbeats and failure detection  | Workers periodically report liveness and active request counts; a timed-out worker becomes unavailable.                                               |
+| Load-aware routing                | Supports `round_robin`, `least_loaded`, `capacity_aware`, `power_of_two`, and `adaptive`.                                                             |
+| Distributed inference routing     | Routes to eligible local or replicated remote workers; retries connection-establishment failures when safe.                                           |
+| Middleware peer discovery         | Discovers peers and monitors their availability.                                                                                                      |
+| Gossip                            | Exchanges worker state with randomly selected peers for eventual dissemination.                                                                       |
+| Versioned replication             | Keeps owner-tagged worker records and tombstones; rejects stale updates to prevent deleted-state resurrection.                                        |
+| Leader election                   | Elects the highest-priority healthy middleware node for **advisory** coordination.                                                                    |
+| SQLite registry persistence       | Provides durable registry snapshot storage, validation, and restoration APIs. Full middleware startup/recovery wiring is being integrated separately. |
+
+### Distributed mechanisms
+
+- **Resource discovery:** Workers advertise their available models and scheduling metadata. A middleware node filters registered/replicated records by model and health before choosing a destination.
+- **Gossip dissemination:** Middleware periodically exchanges worker state with a randomly selected peer (default interval 2 seconds and fanout 1), so knowledge can propagate over multiple rounds.
+- **Versioned replication:** Worker state includes its owning middleware node and a monotonically increasing version. Merge logic rejects stale updates and retains newer deletion tombstones to prevent resurrection.
+- **Failure handling:** Worker heartbeat timeouts mark failed workers unavailable, while per-request routing can retry a different worker after safe connection-establishment failures. Peer health drives leader reelection.
+- **Advisory leader election:** The highest-priority healthy node (normally `middleware-3` in a three-node cluster) is selected for diagnostics. No quorum or distributed write lock is implied.
+- **Persistence:** `PersistentRegistryStore` saves and restores validated SQLite snapshots for a node-owned versioned registry.
+
+### Persistence integration (in progress)
+
+SQLite-backed registry storage and tests are complete and merged. Integration with middleware startup and automatic restart recovery is still in progress.
+
+**Limits of the design:** Leader election is not a quorum/consensus protocol and does not guarantee a unique leader under network partitions. Worker capacities are scheduling metadata, not enforced concurrency limits. Routing retries avoid ambiguous failures that could duplicate execution. Remote routing is restricted to known owners and an explicitly allowed address/port range by default.
+
+## 3. Prerequisites and Installation
+
+- Python 3 and `pip`
+- Git
+- Bash and `curl` for the cluster scripts (Git Bash on Windows, or a Unix-like shell)
+- Local ports **8000–8002** (middleware) and **9101–9103** (workers) available
+
+Clone the repository and work from its root:
+
+```bash
+git clone https://github.com/jsfmu/distributed_middleware.git
+cd distributed_middleware
+python -m venv .venv
+```
+
+Activate the environment:
+
+```bash
+# Windows Git Bash
+source .venv/Scripts/activate
+```
+
+```bash
+# Linux/macOS instead:
+source .venv/bin/activate
+```
+
+Install dependencies:
+
+```bash
+python -m pip install -r requirements.txt
+```
+
+The commands below use `PYTHON=python` because some Git Bash environments resolve `python3` differently from the active virtual environment.
+
+On Windows PowerShell, activate with `.venv\Scripts\Activate.ps1`; on Linux/macOS, use `source .venv/bin/activate`. The cluster scripts use Bash; the command examples below are written for **Windows Git Bash**, with `python` available on `PATH`.
+
+## 4. Quick Start: Three Middleware Nodes and Three Workers
+
+### Step 1 — Start middleware nodes
+
+In the repository root, run:
+
+```bash
+MIDDLEWARE_ARGS="--distributed-routing --routing-policy adaptive" PYTHON=python bash scripts/start_middleware_nodes.sh 3
+```
+
+This starts `middleware-1`, `middleware-2`, and `middleware-3` on ports `8000`, `8001`, and `8002`. The script generates `run/peers.json` and writes process logs to `logs/`.
+
+To test a fixed routing policy, replace `adaptive` with one of the four other policies. To restrict routing to each middleware's local workers, omit `--distributed-routing`. The environment variable `MIDDLEWARE_ARGS` passes extra command-line flags to each started middleware process.
+
+### Step 2 — Start workers
+
+```bash
+PYTHON=python bash scripts/start_workers.sh 3 3
+```
+
+This starts `worker-1`, `worker-2`, and `worker-3` on ports `9101`, `9102`, and `9103`, with the model name `llama`. Each worker is given a preferred middleware node and the other nodes as fallback registration destinations. The script configures a 2-second worker heartbeat interval.
+
+### Step 3 — Check cluster health
+
+```bash
+curl http://127.0.0.1:8000/health
+curl http://127.0.0.1:8001/health
+curl http://127.0.0.1:8002/health
+
+curl http://127.0.0.1:8000/workers
+curl http://127.0.0.1:8000/peers
+curl http://127.0.0.1:8000/replication/workers
+curl http://127.0.0.1:8000/election/status
+```
+
+Peer discovery and gossip are asynchronous; allow several seconds for nodes to observe each other. `GET /workers` shows directly registered workers, while `GET /replication/workers` also exposes replicated state.
+
+With all three middleware nodes healthy, `middleware-3` should eventually be the advisory leader. This is an observation of each node's local election status, not a consensus proof.
+
+To see request-routing metadata, use `curl -i` when sending an inference request. Successful responses include `X-Routing-Policy`, `X-Routing-Reason`, `X-Worker-Owner`, `X-Worker-Scope`, and `X-Routing-Attempts`. The last header is useful for verifying whether a safe retry occurred.
+
+### Step 4 — Send an inference request
+
+Using the included client:
+
+```bash
+python src/client.py --middleware-port 8000 --model llama --input "Hello from the client"
+```
+
+Or directly through HTTP:
+
+```bash
+curl -X POST http://127.0.0.1:8000/infer \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"llama","input":"test request"}'
+```
+
+A successful response identifies the selected worker and contains a **simulated** inference result. To inspect routing candidates:
+
+```bash
+curl "http://127.0.0.1:8000/routing/candidates?model=llama"
+```
+
+### Step 5 — Stop the cluster
+
+```bash
+PYTHON=python bash scripts/stop_all.sh
+```
+
+The script uses PID files in `run/`. On Windows/Git Bash, shell PIDs may not match native Windows Python PIDs; therefore **verify that ports are free before restarting**. If a port is still occupied, inspect the owning process and its command line before terminating it. Do not assume removing a PID file stops a running process.
+
+## 5. Single-Node Manual Setup (Optional)
+
+Instead of the cluster scripts, use separate terminals from the repository root:
+
+```bash
+# Terminal 1: middleware
+python src/middleware/middleware.py --port 8000 --node-id middleware-1 --routing-policy adaptive
+```
+
+```bash
+# Terminal 2: worker
+python src/worker/worker.py --id worker-1 --port 9101 --models llama \
+  --middleware 127.0.0.1:8000 --heartbeat-interval 2
+```
+
+```bash
+# Terminal 3: client
+python src/client.py --middleware-port 8000 --model llama --input "Single-node test"
+```
+
+For worker-side simulation, the worker accepts `--capacity`, `--delay`, `--jitter`, `--load-penalty`, `--heartbeat-interval`, and `--gpu`. It also supports comma-separated model names (`--models llama,vision`) and a fallback middleware list (`--middleware 127.0.0.1:8000,127.0.0.1:8001`).
+
+Example heterogeneous worker (run in a separate terminal with unused port `9104`):
+
+```bash
+python src/worker/worker.py --id worker-4 --port 9104 --models llama \
+  --middleware 127.0.0.1:8000,127.0.0.1:8001 \
+  --capacity 8 --delay 0.4 --jitter 0.05 --load-penalty 0.3 \
+  --heartbeat-interval 2
+```
+
+The `--capacity` value is **advertised metadata** used by routing; it does not strictly reject requests above the number of advertised slots. For a worker without middleware registration, use `--standalone`.
+
+## 6. Routing Strategies
+
+| Policy           | Selection method                                             | Main tradeoff                                                                 |
+| ---------------- | ------------------------------------------------------------ | ----------------------------------------------------------------------------- |
+| `round_robin`    | Rotates through compatible workers.                          | Simple, but ignores unequal load and speed.                                   |
+| `least_loaded`   | Chooses the fewest active requests.                          | Reacts to load, but ignores capacity differences.                             |
+| `capacity_aware` | Minimizes `active_requests / capacity`.                      | Handles heterogeneous advertised capacities, but depends on accurate metrics. |
+| `power_of_two`   | Samples two workers, then chooses the less-loaded candidate. | Avoids scanning every candidate, but introduces randomness.                   |
+| `adaptive`       | Chooses one of the above based on current worker conditions. | Can adjust to conditions, but its benefit depends on the workload.            |
+
+### Routing implementation details
+
+- **Round robin:** Thread-safe per-model rotation over compatible workers; does not inspect load.
+- **Least loaded:** Select the lowest reported `active_requests` value; deterministic worker-ID tie-break.
+- **Capacity aware:** Compute `utilization = active_requests / capacity` and choose the minimum. Workers with invalid capacities are not selected when valid alternatives exist; if _none_ have valid capacity, the selector falls back to round robin.
+- **Power of two:** Randomly sample two compatible workers and select the one with lower reported load; resolve equal loads randomly.
+- **Adaptive:** Select a policy _before_ each request based on current observed conditions, rather than combining numerical scores from several policies.
+
+Adaptive conditions are evaluated in this order:
+
+| Condition                                                  | Selected policy  | Reason                        |
+| ---------------------------------------------------------- | ---------------- | ----------------------------- |
+| Only one compatible worker                                 | `round_robin`    | `single_worker`               |
+| Any missing/invalid load metric                            | `round_robin`    | `missing_load_information`    |
+| All workers have zero active requests                      | `round_robin`    | `all_workers_idle`            |
+| All capacities are valid, differ, and there is active load | `capacity_aware` | `different_worker_capacities` |
+| Maximum load minus minimum load is at least 2              | `least_loaded`   | `load_imbalance`              |
+| At least four candidates remain                            | `power_of_two`   | `large_worker_pool`           |
+| Otherwise                                                  | `round_robin`    | `similar_worker_loads`        |
+
+Because the rules are ordered, the capacity-aware branch can take priority over load imbalance in a heterogeneous worker pool. Adaptive routing is **heuristic**, not an online-learning optimizer. Its advantages depend on conditions and should not be generalized from one benchmark workload.
+
+## 7. Monitoring and Diagnostic Endpoints
+
+| Endpoint                              | Purpose                                                                |
+| ------------------------------------- | ---------------------------------------------------------------------- |
+| `GET /health`                         | Middleware health and leader summary.                                  |
+| `GET /workers`                        | Locally registered worker records.                                     |
+| `GET /peers`                          | Known middleware peers and last observed status.                       |
+| `GET /gossip/received`                | Received gossip snapshots for inspection.                              |
+| `GET /gossip/workers`                 | Consolidated gossip view.                                              |
+| `GET /replication/workers`            | Versioned local records, remote records, and tombstones.               |
+| `GET /routing/candidates?model=llama` | Workers eligible for local/remote inference routing.                   |
+| `GET /election/status`                | Local advisory election state.                                         |
+| `GET /election/coordination`          | Read-only diagnostic on the active leader; nonleaders return an error. |
+| `POST /infer`                         | Inference request with `model` and `input`.                            |
+
+Workers expose `GET /health`, `GET /metrics`, and `POST /infer` on their own ports. Middleware also uses `POST /register`, `POST /heartbeat`, and `POST /gossip` internally.
+
+## 8. Tests
+
+Run unit/regression tests from the repository root:
+
+```bash
+python -m unittest discover -s tests -p 'test_*.py' -v
+```
+
+Run the SQLite registry persistence-specific tests:
+
+```bash
+PYTHON=python bash scripts/test_persistent_registry.sh
+```
+
+The repository also provides integration scripts for multiple middleware nodes and leader election:
+
+```bash
+EXPECT_GOSSIP=1 PYTHON=python bash scripts/test_multi_node.sh all
+PYTHON=python bash scripts/test_leader_election.sh
+```
+
+Typical test coverage includes registry validation, stale/duplicate replication updates, tombstones, peer discovery, election announcements, distributed inference routing, SQLite snapshot integrity, rollback on storage failure, metrics, and all five scheduling policies.
+
+The Bash integration tests launch and terminate processes. Run them against a **clean cluster**, and confirm the required ports are available first. The current `common.sh` relies on `lsof` for port checks; some Windows Git Bash installations do not include `lsof`, and PID-file-based termination may not stop native Windows listener PIDs. For that environment, prefer direct Python tests and verify the port owners before running destructive integration tests. Do **not** assume `stop_all.sh` succeeded based only on its output.
+
+### Manual verification scenarios
+
+1. **Successful request:** With a three-node cluster running, send `POST /infer` to middleware-1, verify a worker responds, and inspect `/routing/candidates?model=llama`.
+2. **Worker failure:** Terminate a _verified_ worker process, send inference requests through a surviving middleware, and confirm fallback routing; check that the failed worker eventually becomes unavailable (configured heartbeat timeout: 30 seconds).
+3. **Leader failure:** Terminate the confirmed process for `middleware-3`, continue sending inference requests to `middleware-1`, and poll `/election/status` on both survivors until they select `middleware-2`.
+4. **Replication consistency:** Register a worker and inspect `/replication/workers` on peers. A controlled newer deletion tombstone must supersede a stale live record.
+
+The benchmark scripts below automate several of these scenarios; they intentionally inject failures and should not be used in a cluster that must remain available.
+
+## 9. Performance and Fault-Tolerance Evaluation
+
+Experiments used **simulated inference workers and local loopback networking**; results are representative of the configured local test environment, not wide-area deployment. Percentile estimates from five runs are preliminary, and different benchmark scripts may use different percentile conventions.
+
+### 9.1 Routing policy comparison (earlier experiment)
+
+Three heterogeneous workers were configured with advertised capacities of **8, 4, and 2**, base inference delays of **0.4, 0.5, and 0.7 seconds**, a load penalty of **0.3**, and a heartbeat interval of **0.2 seconds**. Each policy was tested with **60 requests**, **6 concurrent clients**, and **3 trials** (900 requests total); all 900 succeeded.
+
+| Routing policy   | Mean latency (ms) | P95 latency (ms) | Throughput (req/s) |
+| ---------------- | ----------------: | ---------------: | -----------------: |
+| `round_robin`    |            759.10 |          1143.76 |               7.34 |
+| `least_loaded`   |            706.25 |          1125.00 |               7.93 |
+| `capacity_aware` |            687.98 |           932.88 |               8.30 |
+| `power_of_two`   |            728.69 |          1136.42 |               7.96 |
+| **`adaptive`**   |        **683.12** |       **929.67** |           **8.33** |
+
+Compared with round robin, adaptive showed a **10.01% reduction in average latency**, **18.72% reduction in P95 latency**, and **13.53% increase in throughput** under this configuration. However, adaptive chose `capacity_aware` for **162/180 requests (90%)** and `round_robin` for **18/180 (10%)**. Its mean latency was only about **0.71% better than capacity aware**; these results do not establish an independent benefit from frequent switching or superiority across other workloads.
+
+To reproduce the basic benchmark (the middleware must already be started with the _matching_ policy and workers with the model `llama`):
+
+```bash
+python tests/benchmark_routing.py --policy adaptive --model llama \
+  --scenario heterogeneous --count 60 --concurrency 6 --trial 1
+```
+
+If you change `--policy`, restart the middleware with that same routing policy; the benchmark validates `/health` before proceeding. The script saves per-request CSVs and a trial summary to `results/routing/`. The original heterogeneous measurements used individually configured worker delays/capacities and should not be expected from the unmodified quick-start workers.
+
+### 9.2 Worker failure and failover
+
+Five trials intentionally stopped a worker while a compatible survivor remained. Heartbeat detection averaged **30.287 seconds**. The first _observed_ successful inference after the crash averaged **1.151 seconds**. **169/169 sampled inference requests succeeded**; safe retries were observed in the benchmark.
+
+| Measure                             |     Mean |      P95 |
+| ----------------------------------- | -------: | -------: |
+| Failure detected                    | 30.287 s | 30.962 s |
+| First successful observed inference |  1.151 s |  1.168 s |
+| Confirmed retry                     |  5.346 s |  6.092 s |
+
+The first successful probe is **not** a measurement of exact service downtime. Formal heartbeat detection and the request retry path are separate mechanisms.
+
+### 9.3 Middleware leader failure
+
+A three-node cluster was initialized with `middleware-3` as advisory leader. After terminating it, both surviving nodes agreed on `middleware-2` in all **5/5 trials**. **22/22 sampled inference requests succeeded**.
+
+| Measure                                    |    Mean |     P95 |
+| ------------------------------------------ | ------: | ------: |
+| Both surviving peers detect leader failure | 3.613 s | 4.347 s |
+| Replacement leader established             | 4.626 s | 5.059 s |
+| First successful observed inference        | 2.658 s | 2.679 s |
+| Coordination endpoint available            | 4.633 s | 5.061 s |
+
+Inference remained available in sampled probes while leader election proceeded, illustrating that the elected leader is not a mandatory inference gateway.
+
+### 9.4 Gossip and versioned state convergence
+
+Three middleware nodes were used; each of five trials used unique worker IDs. The benchmark measured when **both remote nodes** observed the expected state.
+
+| Operation                          | Mean full convergence |     P95 | Trials passed |
+| ---------------------------------- | --------------------: | ------: | ------------: |
+| Worker registration                |               3.623 s | 6.199 s |           5/5 |
+| Controlled versioned gossip update |               2.446 s | 3.202 s |           5/5 |
+| Controlled deletion tombstone      |               3.733 s | 6.468 s |           5/5 |
+
+Reintroducing an older live version after a newer tombstone **did not resurrect the deleted worker** on any node in the final-state checks (5/5 trials). The test exercises controlled synthetic messages for versioned gossip and tombstones; it is not a full network-partition test. Fanout-1 randomized gossip accounts for variation in convergence time.
+
+### 9.5 SQLite persistence overhead
+
+The `VersionedWorkerRegistry` library was benchmarked with **8 simulated worker records**, **5 trials**, **50 measured operations per trial per mode**, and fresh temporary databases. The tests compare the same registry operations with no persistence store versus SQLite snapshot persistence. They are **single-process microbenchmarks**, not HTTP or inference benchmarks.
+
+| Operation                   | In-memory mean (ms) | SQLite mean (ms) | Slowdown |
+| --------------------------- | ------------------: | ---------------: | -------: |
+| Local update                |              0.0413 |           5.2846 |  127.93x |
+| Remote update               |              0.0196 |           4.2338 |  216.29x |
+| Worker deletion             |              0.0357 |           5.1920 |  145.52x |
+| Worker re-registration      |              0.0369 |           6.7311 |  182.45x |
+| Direct SQLite snapshot save |                 N/A |           3.6872 |      N/A |
+| Direct SQLite snapshot load |                 N/A |           1.0297 |      N/A |
+
+SQLite adds a large **relative** cost compared with very fast in-memory updates, but the measured operations averaged several milliseconds. The persistence library provides durable snapshots and restoration primitives; **end-to-end middleware restart recovery is not measured by this microbenchmark**.
+
+### 9.6 Benchmark commands and result locations
+
+The following scripts were developed for the Phase 12 fault-tolerance branch. **Check that they are present in your checked-out branch before running them** (they may not all be merged into `main`):
+
+```bash
+# Requires a healthy multi-worker cluster; crashes worker-1
+python scripts/run_worker_failure_trials.py
+
+# Requires three healthy middleware nodes and compatible workers;
+# intentionally crashes middleware-3
+python scripts/benchmark_leader_failure.py --trial 1
+
+# Requires three healthy middleware nodes; injects controlled gossip records
+python scripts/benchmark_gossip_convergence.py --trial 1
+
+# Uses in-process registries and temporary SQLite databases; no cluster needed
+python scripts/benchmark_persistence_overhead.py --trials 5 --operations 50 --workers 8
+```
+
+Raw routing benchmark output is written to `results/routing/`; fault-tolerance and SQLite microbenchmark output is written to `results/fault_tolerance/`. These directories are ignored by Git. The test/benchmark setup is local, so wall-clock delays, OS scheduling, process startup, polling, and host performance all affect results.
+
+## 10. Project Structure
 
 ```text
 distributed_middleware/
@@ -70,550 +409,66 @@ distributed_middleware/
 │   ├── middleware/
 │   │   ├── middleware.py
 │   │   ├── routing.py
-│   │   └── failure_detector.py
+│   │   ├── distributed_routing.py
+│   │   ├── registry.py
+│   │   ├── replication.py
+│   │   ├── failure_detector.py
+│   │   ├── peers.py
+│   │   ├── gossip.py
+│   │   ├── election.py
+│   │   └── persistence.py
 │   └── worker/
 │       ├── worker.py
 │       ├── heartbeat.py
 │       └── metrics.py
-└── tests/
-    ├── benchmark_routing.py
-    ├── test_metrics.py
-    └── test_routing.py
+├── scripts/                  # Cluster launch, tests, and benchmarks
+├── tests/                    # Unit and regression tests
+└── docs/                     # Project documentation
 ```
 
-Generated benchmark results are stored locally in `results/routing/` and excluded from version control.
+The `run/`, `logs/`, `results/`, and local database directories are generated during execution where needed.
 
-## 4. Implemented Features
+## 11. Division of Work
 
-### Worker Registration and Resource Discovery
+| Area                         | Yingyu Gu                                                                                         | Joseph                                                                                           |
+| ---------------------------- | ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| Worker processes and client  | Middleware integration and routing interfaces                                                     | Worker implementation, registration, metrics, heartbeat sending, simulated inference, and client |
+| Routing and failure handling | Routing strategies, distributed routing, retries/quarantine, heartbeat receiver, failure detector | Worker-side failure/reconnection behavior and workload tests                                     |
+| Middleware membership        | Peer management, gossip reception, state merging                                                  | Gossip transport/sending and integration support                                                 |
+| Replication and consistency  | Versioned registry integration, remote state handling                                             | Replication versions and conflict-resolution logic                                               |
+| Leader election              | Priority-based advisory election and leader failover logic                                        | Crash/restart testing and integration support                                                    |
+| Persistence and recovery     | SQLite snapshot store, registry persistence integration and tests                                 | Middleware startup/restart recovery integration                                                  |
+| Evaluation                   | Worker/leader failure, gossip convergence, SQLite overhead                                        | Routing performance, throughput, concurrency, scalability                                        |
+| Shared work                  | Architecture, integration, debugging, demonstrations, final documentation                         | Architecture, integration, debugging, demonstrations, final documentation                        |
 
-Workers register their ID, network address, supported models, advertised capacity, and hardware information.
+The division above describes the principal areas of responsibility. Shared integration and review involved both team members.
 
-Middleware maintains an in-memory worker registry and discovers workers capable of processing a requested model.
+## 12. Known Limitations
 
-### Heartbeats and Failure Detection
+- Workers simulate inference; the system does not run real AI models.
+- Experiments use local loopback networking, so they do not establish WAN-scale performance.
+- Gossip provides eventual convergence, not immediate agreement between middleware nodes.
+- Advisory leader election does not implement quorum consensus, fencing, or guaranteed single leadership during partitions.
+- SQLite persistence of registry snapshots is implemented, but full middleware startup/restart integration and measured end-to-end recovery must be confirmed separately.
+- Registry persistence and gossip do not by themselves guarantee that a recovered worker is reachable; revalidation is required before routing.
+- The Bash process scripts can encounter PID differences on Windows/Git Bash; verify process ownership when cleaning up a cluster.
 
-Workers periodically report their active request counts, advertised capacity, and resource metrics.
+## 13. Troubleshooting
 
-Middleware monitors heartbeat timestamps and marks workers unavailable if they stop reporting within the configured timeout.
+**Connection refused:** Verify the service is running with `curl http://127.0.0.1:8000/health`, inspect `logs/middleware-1.log`, and confirm the port is not occupied by an older process. Also check worker logs in `logs/worker-1.log` and verify the virtual environment is active.
 
-Unavailable workers remain visible in the registry but are excluded from inference routing.
+**No worker supports the model:** Start the workers with `MODELS=llama` (the cluster-script default); check `GET /workers` and `GET /routing/candidates?model=llama`.
 
-### Load-Aware Routing
+**Nodes disagree immediately after startup:** Allow time for peer discovery, gossip, and leader election; check `/peers`, `/replication/workers`, and `/election/status` on each node.
 
-The middleware supports five routing modes:
+**Restarted process does not bind its port:** `stop_all.sh` may have left a native Windows process running. From Git Bash on Windows, inspect port ownership using `netstat -ano | findstr ":8000"` (or `:8001`, `:8002`, `:9101`, etc.) and the command line of the returned PID through PowerShell `Get-CimInstance Win32_Process`. **Only terminate PIDs after confirming they belong to this project**; avoid killing every Python process or assuming stale `run/*.pid` files correspond to native listener PIDs.
 
-| Policy           | Description                                                                |
-| ---------------- | -------------------------------------------------------------------------- |
-| `round_robin`    | Distributes requests sequentially among compatible workers.                |
-| `least_loaded`   | Selects the worker with the fewest active requests.                        |
-| `capacity_aware` | Selects the worker with the lowest relative utilization.                   |
-| `power_of_two`   | Randomly samples two workers and chooses the less-loaded candidate.        |
-| `adaptive`       | Automatically selects a routing policy based on current worker conditions. |
+**Need a different Python executable:** Prefix scripts with `PYTHON=python` or another appropriate interpreter path.
 
-The default routing mode is `adaptive`. Individual policies remain available for manual selection and benchmarking.
+**Workers register but remote inference does not work:** Remote routing is off unless `--distributed-routing` is set. Inspect `/routing/candidates?model=llama`, peer health, and the remote owner/host/port restrictions. Defaults allow `127.0.0.1` and worker ports `9100–9199`; external deployment needs explicitly configured trust and address restrictions.
 
-## 5. Setup
+**Leader election seems inconsistent immediately after a crash:** Wait for the peer-discovery cycle, then inspect `/peers` and `/election/status` on **both** survivors. Advisory leadership is derived from their local health views and is not quorum consensus.
 
-### Requirements
+---
 
-- Python 3
-- Flask
-- Requests
-
-Create a virtual environment:
-
-```bash
-python -m venv .venv
-```
-
-Activate it on Windows PowerShell:
-
-```powershell
-.venv\Scripts\Activate.ps1
-```
-
-Install dependencies:
-
-```bash
-pip install -r requirements.txt
-```
-
-Run all commands from the project root.
-
-## 6. Running the System
-
-### Step 1 — Start Middleware
-
-Start middleware using adaptive routing:
-
-```bash
-python src/middleware/middleware.py --port 8000
-```
-
-To select a specific routing policy:
-
-```bash
-python src/middleware/middleware.py --port 8000 --routing-policy least_loaded
-```
-
-Available policies:
-
-```text
-round_robin
-least_loaded
-capacity_aware
-power_of_two
-adaptive
-```
-
-### Step 2 — Start Workers
-
-Open a separate terminal for each worker.
-
-**Worker 1**
-
-```bash
-python src/worker/worker.py --id worker-1 --port 9001 --models model-a --capacity 8
-```
-
-**Worker 2**
-
-```bash
-python src/worker/worker.py --id worker-2 --port 9002 --models model-a --capacity 4
-```
-
-**Worker 3**
-
-```bash
-python src/worker/worker.py --id worker-3 --port 9003 --models model-a --capacity 2
-```
-
-Each worker registers with middleware automatically.
-
-Workers can advertise multiple models using comma-separated names:
-
-```bash
-python src/worker/worker.py --id worker-4 --port 9004 --models model-a,model-b --capacity 4
-```
-
-### Step 3 — Submit an Inference Request
-
-```bash
-python src/client.py --model model-a --input "Hello world"
-```
-
-Example response:
-
-```json
-{
-  "worker_id": "worker-1",
-  "model": "model-a",
-  "result": "Simulated inference result from worker-1 using model-a: Hello world"
-}
-```
-
-The selected worker depends on the routing policy and current system conditions.
-
-## 7. Worker Configuration
-
-Workers support several configurable parameters for simulating different processing capabilities.
-
-| Argument               | Description                               |
-| ---------------------- | ----------------------------------------- |
-| `--id`                 | Unique worker identifier                  |
-| `--port`               | Worker HTTP port                          |
-| `--models`             | Comma-separated supported models          |
-| `--capacity`           | Advertised concurrent request capacity    |
-| `--delay`              | Base inference delay in seconds           |
-| `--jitter`             | Random variation added to inference delay |
-| `--load-penalty`       | Additional delay based on concurrent load |
-| `--heartbeat-interval` | Time between heartbeat messages           |
-| `--gpu`                | GPU hardware label                        |
-| `--standalone`         | Run without middleware registration       |
-
-Example simulated worker:
-
-```bash
-python src/worker/worker.py --id worker-1 --port 9001 --models model-a --capacity 8 --delay 0.5 --load-penalty 0.3 --heartbeat-interval 1
-```
-
-Worker capacity is currently **advertised scheduling metadata**, not an enforced maximum number of concurrent inference requests.
-
-## 8. Routing Algorithms
-
-### Round Robin
-
-Workers are selected sequentially using a per-model rotation index.
-
-This provides simple request distribution without considering workload differences. Shared routing state is protected with a lock to support concurrent middleware requests.
-
-### Least Loaded
-
-Middleware selects the worker with the fewest reported active requests.
-
-This can improve load distribution, but it does not account for differences in worker processing capacity.
-
-### Capacity Aware
-
-Worker utilization is calculated as:
-
-```text
-utilization = active_requests / capacity
-```
-
-Middleware selects the worker with the lowest utilization.
-
-Example:
-
-```text
-Worker 1: 2 / 8 = 25%
-Worker 2: 1 / 2 = 50%
-
-Selected: Worker 1
-```
-
-Workers without valid advertised capacity are excluded from capacity-based comparison when valid alternatives exist.
-
-If no worker reports valid capacity, routing falls back to round robin.
-
-### Power of Two Choices
-
-The middleware randomly samples two compatible workers and compares their active request counts.
-
-The worker with the lower load is selected. Equal loads are resolved randomly.
-
-This reduces the number of candidates examined per routing decision compared with scanning the complete worker pool.
-
-### Adaptive Routing
-
-Adaptive routing automatically selects a scheduling algorithm for each inference request.
-
-The following rules are evaluated in order:
-
-| Condition                                              | Selected policy |
-| ------------------------------------------------------ | --------------- |
-| Only one compatible worker                             | Round robin     |
-| Missing or invalid load information                    | Round robin     |
-| All workers idle                                       | Round robin     |
-| Different valid worker capacities with active requests | Capacity aware  |
-| Load difference of at least 2 requests                 | Least loaded    |
-| At least 4 compatible workers                          | Power of two    |
-| Otherwise                                              | Round robin     |
-
-Adaptive routing logs the selected worker, routing algorithm, and reason for the decision.
-
-The middleware can still be started with an explicit policy to support controlled comparisons.
-
-## 9. Health Monitoring and Failure Detection
-
-Middleware uses periodic heartbeat messages to monitor worker availability.
-
-Default configuration:
-
-```text
-Heartbeat interval: 10 seconds
-Heartbeat timeout: 30 seconds
-Failure detector check interval: 1 second
-```
-
-For experiments requiring more frequent load updates:
-
-```bash
---heartbeat-interval 1
-```
-
-Workers that fail to send heartbeats within the timeout are marked unavailable and excluded from future routing decisions.
-
-### Monitoring Endpoints
-
-**Middleware health**
-
-```bash
-curl http://127.0.0.1:8000/health
-```
-
-**Registered workers**
-
-```bash
-curl http://127.0.0.1:8000/workers
-```
-
-**Worker metrics**
-
-```bash
-curl http://127.0.0.1:9001/metrics
-```
-
-The registry records worker status, heartbeat timestamps, active requests, capacity, and hardware information.
-
-Because the registry is currently stored in memory, restarting middleware clears worker registrations. Workers must be restarted to register again.
-
-## 10. Performance Benchmarking
-
-Routing policies were evaluated using concurrent inference requests and simulated heterogeneous workers.
-
-Benchmark implementation:
-
-```text
-tests/benchmark_routing.py
-```
-
-### Experimental Configuration
-
-Three simulated workers were configured with different capacities and processing delays.
-
-| Configuration        | Worker 1 | Worker 2 | Worker 3 |
-| -------------------- | -------: | -------: | -------: |
-| Advertised capacity  |        8 |        4 |        2 |
-| Base inference delay |    0.4 s |    0.5 s |    0.7 s |
-| Load penalty         |      0.3 |      0.3 |      0.3 |
-| Heartbeat interval   |    0.2 s |    0.2 s |    0.2 s |
-
-Each routing policy was tested using:
-
-| Parameter                  | Value |
-| -------------------------- | ----- |
-| Total requests per trial   | 60    |
-| Concurrent client requests | 6     |
-| Trials per policy          | 3     |
-| Routing policies           | 5     |
-| Total benchmark runs       | 15    |
-| Total inference requests   | 900   |
-
-Workers were simulated locally using Flask, with configurable inference delays and load penalties to approximate heterogeneous processing performance.
-
-### Running Benchmarks
-
-Start middleware using the desired routing policy, then start the three workers with the experimental configuration above.
-
-Example:
-
-```bash
-python src/middleware/middleware.py --port 8000 --routing-policy adaptive
-```
-
-Run a benchmark:
-
-```bash
-python tests/benchmark_routing.py --policy adaptive --scenario heterogeneous --count 60 --concurrency 6 --trial 1
-```
-
-Repeat using `--trial 2` and `--trial 3`.
-
-Run the same procedure for:
-
-```text
-round_robin
-least_loaded
-capacity_aware
-power_of_two
-adaptive
-```
-
-Each trial records:
-
-- Successful and failed requests
-- Mean end-to-end inference latency
-- P95 end-to-end inference latency
-- Successful-request throughput
-- Request distribution across workers
-- Selected routing policies
-
-Benchmark outputs are saved to:
-
-```text
-results/routing/
-```
-
-An aggregate summary is stored in:
-
-```text
-results/routing/summary.csv
-```
-
-## 11. Benchmark Results
-
-### 11.1 Overall Results
-
-All five policies were evaluated across three trials with identical workload parameters.
-
-**All 900 inference requests completed successfully, with zero failed requests.**
-
-The following table reports averages of the three trial-level metrics.
-
-| Routing policy | Mean latency (ms) ↓ | P95 latency (ms) ↓ | Throughput (req/s) ↑ |
-| -------------- | ------------------: | -----------------: | -------------------: |
-| Round robin    |              759.10 |            1143.76 |                 7.34 |
-| Least loaded   |              706.25 |            1125.00 |                 7.93 |
-| Capacity aware |              687.98 |             932.88 |                 8.30 |
-| Power of two   |              728.69 |            1136.42 |                 7.96 |
-| **Adaptive**   |          **683.12** |         **929.67** |             **8.33** |
-
-Adaptive routing achieved the lowest observed mean latency and P95 latency and the highest mean throughput.
-
-Capacity-aware routing performed similarly, suggesting that capacity normalization was an important factor in handling the heterogeneous workload.
-
-### 11.2 Improvement Over Round Robin
-
-Compared with the round-robin baseline, adaptive routing achieved:
-
-| Metric       | Round robin |   Adaptive |      Improvement |
-| ------------ | ----------: | ---------: | ---------------: |
-| Mean latency |   759.10 ms |  683.12 ms | 10.01% reduction |
-| P95 latency  |  1143.76 ms |  929.67 ms | 18.72% reduction |
-| Throughput   |  7.34 req/s | 8.33 req/s |  13.53% increase |
-
-These results indicate that load-aware routing can improve inference performance when workers have different processing capabilities.
-
-### 11.3 Individual Trial Results
-
-The following measurements were collected across the three benchmark trials.
-
-| Policy         | Trial | Mean latency (ms) | P95 latency (ms) | Throughput (req/s) |
-| -------------- | ----: | ----------------: | ---------------: | -----------------: |
-| Round robin    |     1 |            756.83 |          1142.82 |               7.33 |
-| Round robin    |     2 |            762.36 |          1145.84 |               7.32 |
-| Round robin    |     3 |            758.10 |          1142.61 |               7.37 |
-| Least loaded   |     1 |            704.76 |          1124.92 |               8.10 |
-| Least loaded   |     2 |            695.61 |          1124.88 |               7.96 |
-| Least loaded   |     3 |            718.38 |          1125.19 |               7.74 |
-| Capacity aware |     1 |            685.45 |           928.93 |               8.33 |
-| Capacity aware |     2 |            692.91 |           938.37 |               8.29 |
-| Capacity aware |     3 |            685.57 |           931.35 |               8.28 |
-| Power of two   |     1 |            735.39 |          1141.29 |               8.00 |
-| Power of two   |     2 |            749.82 |          1125.30 |               7.60 |
-| Power of two   |     3 |            700.86 |          1142.68 |               8.29 |
-| Adaptive       |     1 |            679.72 |           919.20 |               8.48 |
-| Adaptive       |     2 |            694.11 |           955.19 |               8.19 |
-| Adaptive       |     3 |            675.53 |           914.62 |               8.33 |
-
-Every trial completed 60/60 requests successfully.
-
-### 11.4 Latency Consistency
-
-The standard deviation of trial-level mean latency was calculated for each policy.
-
-| Policy         | Mean latency (ms) | Standard deviation (ms) |
-| -------------- | ----------------: | ----------------------: |
-| Round robin    |            759.10 |                    2.90 |
-| Least loaded   |            706.25 |                   11.46 |
-| Capacity aware |            687.98 |                    4.27 |
-| Power of two   |            728.69 |                   25.16 |
-| Adaptive       |            683.12 |                    9.75 |
-
-Capacity-aware routing demonstrated relatively consistent performance across the three trials.
-
-Power of Two Choices showed the greatest variability, which is consistent with its randomized candidate selection.
-
-Adaptive routing achieved the lowest average latency, although its performance varied more than capacity-aware routing.
-
-### 11.5 Adaptive Routing Behavior
-
-Across the three adaptive benchmark trials, middleware selected:
-
-| Selected algorithm | Requests | Percentage |
-| ------------------ | -------: | ---------: |
-| Capacity aware     |      162 |        90% |
-| Round robin        |       18 |        10% |
-| Least loaded       |        0 |         0% |
-| Power of two       |        0 |         0% |
-
-Because worker capacities differed, the adaptive selector primarily chose capacity-aware routing once workers were processing requests.
-
-When all workers were idle, adaptive routing selected round robin.
-
-This explains why adaptive and capacity-aware routing produced similar performance.
-
-Adaptive routing improved mean latency by approximately 0.71% over capacity-aware routing, but this small difference does not establish a statistically significant advantage.
-
-### 11.6 Key Findings
-
-**Finding 1 — Load awareness improves performance**
-
-Least-loaded routing reduced mean latency compared with round robin by considering the number of active requests.
-
-**Finding 2 — Capacity normalization benefits heterogeneous workers**
-
-Capacity-aware routing performed better than raw least-loaded routing in this configuration. It directed more requests toward workers with greater advertised capacity and shorter simulated inference delays.
-
-**Finding 3 — Randomized routing introduces variability**
-
-Power of Two Choices performed better than round robin on average but had greater trial-to-trial latency variability.
-
-**Finding 4 — Adaptive routing achieved the best observed averages**
-
-Adaptive routing produced the lowest mean latency and P95 latency and the highest throughput across the three trials.
-
-However, because it primarily selected capacity-aware scheduling, the measured improvement cannot be attributed solely to dynamic policy switching.
-
-**Finding 5 — Routing policies should be evaluated under multiple workloads**
-
-These results are specific to a heterogeneous-worker configuration with simulated inference delays and six concurrent client requests. Additional workload scenarios would be required to establish broader performance advantages.
-
-## 12. Automated Testing
-
-The project includes automated tests for worker metrics and routing correctness.
-
-### Worker Metrics Tests
-
-File:
-
-```text
-tests/test_metrics.py
-```
-
-Tests verify:
-
-- Active request increment and decrement
-- Prevention of negative request counts
-- Correct cleanup when inference raises exceptions
-- Concurrent metrics tracking
-- Peak load measurement
-- Capacity and available-slot reporting
-- Capacity acquisition limits
-
-### Routing and Middleware Tests
-
-File:
-
-```text
-tests/test_routing.py
-```
-
-Tests verify:
-
-- Round-robin rotation and thread safety
-- Least-loaded worker selection
-- Capacity-aware utilization comparison
-- Missing-capacity fallback
-- Power of Two candidate sampling and tie handling
-- Adaptive policy decisions
-- Empty and single-worker cases
-- Heartbeat registry updates
-- Unavailable-worker exclusion under all five routing modes
-- Request validation and unavailable-worker handling
-
-### Run All Tests
-
-From the project root:
-
-```bash
-python -m unittest discover -s tests -p "test_*.py" -v
-```
-
-Latest verified result:
-
-```text
-Ran 23 tests in 0.127s
-
-OK
-```
-
-| Test suite             | Passed | Failed |
-| ---------------------- | -----: | -----: |
-| Worker metrics         |      7 |      0 |
-| Routing and middleware |     16 |      0 |
-| **Total**              | **23** |  **0** |
-
-All 23 automated tests passed.
+**Course project:** CS249 Distributed Systems. The purpose of this system is to demonstrate resource discovery and allocation, gossip-based dissemination, versioned replication, fault detection, advisory leader election, and the durability/performance tradeoff in distributed middleware.
