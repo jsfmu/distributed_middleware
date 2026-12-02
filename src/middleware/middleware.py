@@ -143,7 +143,6 @@ def recover_from_disk(db_path):
             "restored_tombstones": len(snapshot["tombstones"]) if snapshot else 0,
             "reverified_workers": [],
             "persistence_errors": 0,
-            "recovery_complete": recovery_summary()["recovery_complete"],
         })
 
     print(
@@ -226,11 +225,21 @@ def register_worker():
         "hardware": data.get("hardware", {})
     }
 
+    was_pending = any(
+        pending["worker_id"] == worker["worker_id"]
+        for pending in replicated_registry.pending_local_recovery()
+    )
+
     with registry_lock:
         worker_registry[worker["worker_id"]] = worker
 
     # Sync local worker state into the versioned replicated registry
     sync_local_replication()
+
+    if was_pending:
+        with recovery_lock:
+            recovery_state["reverified_workers"].append(worker["worker_id"])
+        print(f"[RECOVERY] node={NODE_ID} worker={worker['worker_id']} re-verified")
 
     print(
         f"[REGISTER] worker={worker['worker_id']} "
@@ -298,6 +307,21 @@ def election_coordination():
             "election": state
         }), 409
 
+    replica = replicated_registry.replication_snapshot()
+
+    return jsonify({
+        "leader_id": state["leader_id"],
+        "operation": "read_only_cluster_diagnostic",
+        "local_worker_count": replica["local_count"],
+        "fresh_remote_worker_count": replica["fresh_remote_count"],
+        "eligible_nodes": state["eligible_nodes"]
+    }), 200
+
+
+# ----------------------------------------------------------------------
+# Restart Recovery Status
+# ----------------------------------------------------------------------
+
 def recovery_summary():
     status = replicated_registry.recovery_status()
 
@@ -323,17 +347,6 @@ def recovery_summary():
 @app.get("/recovery/status")
 def get_recovery_status():
     return jsonify({"node_id": NODE_ID, **recovery_summary()})
-
-
-    replica = replicated_registry.replication_snapshot()
-
-    return jsonify({
-        "leader_id": state["leader_id"],
-        "operation": "read_only_cluster_diagnostic",
-        "local_worker_count": replica["local_count"],
-        "fresh_remote_worker_count": replica["fresh_remote_count"],
-        "eligible_nodes": state["eligible_nodes"]
-    }), 200
 
 
 # ----------------------------------------------------------------------
@@ -645,7 +658,14 @@ def receive_gossip():
 
     # Apply versioned updates to the replicated registry.
     # Legacy messages without versions remain snapshot-only.
-    outcomes = replicated_registry.apply_remote_batch(workers)
+    try:
+        outcomes = replicated_registry.apply_remote_batch(workers)
+    except PersistenceError as exc:
+        with recovery_lock:
+            recovery_state["persistence_errors"] += 1
+        print(f"[RECOVERY] node={NODE_ID} persistence write failed: {exc}")
+        # 503 tells the sender to retry on its next gossip round
+        return jsonify({"error": "persistence unavailable"}), 503
 
     if outcomes:
         print(
@@ -863,7 +883,14 @@ def sync_local_replication():
 
         # Keep both operations serialized so an older
         # snapshot cannot overwrite a newer local update.
-        replicated_registry.sync_local_workers(workers)
+        try:
+            replicated_registry.sync_local_workers(workers)
+        except PersistenceError as exc:
+            # The registry rolled back its in-memory state. worker_registry
+            # still holds the change, so the next heartbeat retries the save.
+            with recovery_lock:
+                recovery_state["persistence_errors"] += 1
+            print(f"[RECOVERY] node={NODE_ID} persistence write failed: {exc}")
 
 
 @app.get("/replication/workers")
