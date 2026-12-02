@@ -23,6 +23,7 @@ from distributed_routing import (
 
 from gossip import start_gossip
 from election import LeaderElection
+from persistence import PersistentRegistryStore, PersistenceError
 
 HEARTBEAT_TIMEOUT = 30
 HEALTH_CHECK_INTERVAL = 1
@@ -1333,16 +1334,16 @@ if __name__ == "__main__":
     )
 
     parser.add_argument(
-            "--data-dir",
-            default="data",
-            help="Directory for this node's SQLite database"
-        )
+        "--data-dir",
+        default="data",
+        help="Directory for this node's SQLite database"
+    )
     
     parser.add_argument(
-            "--no-persistence",
-            action="store_true",
-            help="Run with in-memory state only"
-        )
+    "--no-persistence",
+        action="store_true",
+        help="Run with in-memory state only"
+    )
 
     args = parser.parse_args()
 
