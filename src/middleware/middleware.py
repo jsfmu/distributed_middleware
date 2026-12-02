@@ -1399,8 +1399,16 @@ if __name__ == "__main__":
 
     NODE_ID = args.node_id or f"middleware-{args.port}"
 
-    # Initialize replication with the final middleware node ID.
-    replicated_registry = VersionedWorkerRegistry(NODE_ID)
+    if args.no_persistence:
+        replicated_registry = VersionedWorkerRegistry(NODE_ID)
+        print(f"[RECOVERY] node={NODE_ID} persistence disabled")
+    else:
+        db_path = Path(args.data_dir) / f"{NODE_ID}.db"
+        try:
+            recover_from_disk(db_path)
+        except (PersistenceError, ValueError) as exc:
+            # Refuse to start rather than silently losing state.
+            parser.error(f"cannot recover from {db_path}: {exc}")
 
     if args.peers_file:
         try:
