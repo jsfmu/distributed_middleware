@@ -1332,6 +1332,18 @@ if __name__ == "__main__":
         help="Enable routing to eligible remote workers"
     )
 
+    parser.add_argument(
+            "--data-dir",
+            default="data",
+            help="Directory for this node's SQLite database"
+        )
+    
+    parser.add_argument(
+            "--no-persistence",
+            action="store_true",
+            help="Run with in-memory state only"
+        )
+
     args = parser.parse_args()
 
     ROUTING_POLICY = args.routing_policy
