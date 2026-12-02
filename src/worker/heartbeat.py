@@ -46,7 +46,22 @@ async def heartbeat_loop(
         except requests.RequestException as exc:
             print(f"[HEARTBEAT ERROR] worker={worker_id} url={url} error={exc}")
 
+        ok = False
+        needs_register = False
+        try:
+            response = await asyncio.to_thread(requests.post, url, json=payload, timeout=5)
+            ok = response.status_code == 200
+            # 404 means the middleware restarted and no longer knows us.
+            needs_register = response.status_code == 404
+            print(f"[HEARTBEAT] worker={worker_id} url={url} status={response.status_code}")
+        except requests.RequestException as exc:
+            print(f"[HEARTBEAT ERROR] worker={worker_id} url={url} error={exc}")
+
         if ok:
+            failures = 0
+        elif needs_register and on_failure is not None:
+            print(f"[HEARTBEAT] worker={worker_id} unknown to middleware, re-registering")
+            await asyncio.to_thread(on_failure)
             failures = 0
         else:
             failures += 1

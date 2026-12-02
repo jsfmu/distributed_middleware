@@ -143,6 +143,7 @@ def recover_from_disk(db_path):
             "restored_tombstones": len(snapshot["tombstones"]) if snapshot else 0,
             "reverified_workers": [],
             "persistence_errors": 0,
+            "recovery_complete": recovery_summary()["recovery_complete"],
         })
 
     print(
@@ -296,6 +297,33 @@ def election_coordination():
             "error": "not leader",
             "election": state
         }), 409
+
+def recovery_summary():
+    status = replicated_registry.recovery_status()
+
+    with recovery_lock:
+        state = copy.deepcopy(recovery_state)
+
+    # A remote owner that never comes back should not block recovery
+    # forever. After remote_ttl, the unverified records are only stale data.
+    restored_at = state["restored_at"]
+    grace_expired = (
+        restored_at is not None
+        and time.time() - restored_at > replicated_registry.remote_ttl
+    )
+
+    state.update(status)
+    state["recovery_complete"] = (
+        not status["pending_local"]
+        and (not status["unverified_remote"] or grace_expired)
+    )
+    return state
+
+
+@app.get("/recovery/status")
+def get_recovery_status():
+    return jsonify({"node_id": NODE_ID, **recovery_summary()})
+
 
     replica = replicated_registry.replication_snapshot()
 
