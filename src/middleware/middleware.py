@@ -106,6 +106,53 @@ leader_election = LeaderElection(
     on_announcement=broadcast_leader_announcement
 )
 
+persistence_store = None
+recovery_lock = threading.Lock()
+recovery_state = {
+    "enabled": False,
+    "db_path": None,
+    "restored_at": None,
+    "restored_local": 0,
+    "restored_remote": 0,
+    "restored_tombstones": 0,
+    "reverified_workers": [],
+    "persistence_errors": 0,
+}
+
+
+def recover_from_disk(db_path):
+    global persistence_store, replicated_registry
+
+    store = PersistentRegistryStore(db_path, NODE_ID)
+    registry = VersionedWorkerRegistry(NODE_ID, persistence_store=store)
+
+    snapshot = store.load_snapshot()
+    if snapshot is not None:
+        registry.restore_persistent_state(snapshot)
+
+    persistence_store = store
+    replicated_registry = registry
+
+    with recovery_lock:
+        recovery_state.update({
+            "enabled": True,
+            "db_path": str(db_path),
+            "restored_at": time.time(),
+            "restored_local": len(snapshot["local_workers"]) if snapshot else 0,
+            "restored_remote": len(snapshot["remote_workers"]) if snapshot else 0,
+            "restored_tombstones": len(snapshot["tombstones"]) if snapshot else 0,
+            "reverified_workers": [],
+            "persistence_errors": 0,
+        })
+
+    print(
+        f"[RECOVERY] node={NODE_ID} db={db_path} "
+        f"local_pending={recovery_state['restored_local']} "
+        f"remote_unverified={recovery_state['restored_remote']} "
+        f"tombstones={recovery_state['restored_tombstones']}"
+    )
+    return snapshot
+
 # Versioned worker state used for distributed replication
 replicated_registry = VersionedWorkerRegistry(NODE_ID)
 
