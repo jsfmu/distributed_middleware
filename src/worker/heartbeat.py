@@ -39,14 +39,6 @@ async def heartbeat_loop(
         print(f"[HEARTBEAT PAYLOAD] {payload}")
 
         ok = False
-        try:
-            response = await asyncio.to_thread(requests.post, url, json=payload, timeout=5)
-            ok = response.status_code == 200
-            print(f"[HEARTBEAT] worker={worker_id} url={url} status={response.status_code}")
-        except requests.RequestException as exc:
-            print(f"[HEARTBEAT ERROR] worker={worker_id} url={url} error={exc}")
-
-        ok = False
         needs_register = False
         try:
             response = await asyncio.to_thread(requests.post, url, json=payload, timeout=5)
