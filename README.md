@@ -299,9 +299,21 @@ PYTHON=python bash scripts/test_long_outage_recovery.sh
 
 Each restart scenario starts a temporary local cluster, injects a middleware failure, records its metrics in `results/`, and stops its processes. Run only one cluster integration test at a time.
 
-Typical test coverage includes registry validation, stale/duplicate replication updates, tombstones, peer discovery, election announcements, distributed inference routing, SQLite snapshot integrity, registration/heartbeat rollback on storage failure, restart recovery, metrics, and all five scheduling policies. The final regression run completed **208 tests with 0 failures**.
+Typical test coverage includes registry validation, stale/duplicate replication updates, tombstones, peer discovery, election announcements, distributed inference routing, SQLite snapshot integrity, registration/heartbeat rollback on storage failure, restart recovery, metrics, and all five scheduling policies. The latest regression run completed **209 tests with 0 failures**, including the new leader-independent recovery test.
 
 The Bash integration tests launch and terminate processes. Run them against a **clean cluster**, and confirm the required ports are available first. The current `common.sh` uses a Python socket connection check for occupied ports, but PID-file-based termination may still fail to stop native Windows listener PIDs. For that environment, prefer direct Python tests and verify the port owners before running destructive integration tests. Do **not** assume `stop_all.sh` succeeded based only on its output.
+
+Additional checks were also completed:
+
+```bash
+# Validate the published five-trial restart-recovery CSVs
+python scripts/validate_fault_tolerance_results.py
+
+# Check that local recovery can finish without an active advisory leader
+python -m unittest discover -s tests -p 'test_recovery_without_leader.py' -v
+```
+
+The CSV verifier checks internal consistency and nonnegative event timings; it does not compare every row against archived runtime logs. The leader-independent test simulates unavailable advisory leadership and does not substitute for a multi-node partition test.
 
 ### Manual verification scenarios
 
@@ -441,30 +453,134 @@ The curated CSV files below contain the exact per-trial measurements used in the
 - [Short-outage restart recovery — five trials](docs/benchmark-results/restart_recovery_5_trials.csv)
 - [Extended-outage worker failover — five trials](docs/benchmark-results/long_outage_recovery_5_trials.csv)
 
-### 9.9 Benchmark commands and result locations
+### 9.9 Middleware startup with and without persistence
 
-The following scripts were developed for the fault-tolerance branch. **Check that they are present in your checked-out branch before running them** (they may not all be merged into `main`):
+Three local trials compared a newly started middleware process with persistence disabled (`--no-persistence`) against persistence enabled with an **empty** SQLite database. The benchmark launched a separate middleware subprocess for each configuration, used an HTTP `/health` response as its startup-completion event, and alternated measurement order between trials. It used temporary directories and dynamic loopback ports.
+
+| Configuration             | Trial 1 (s) | Trial 2 (s) | Trial 3 (s) |  Mean (s) |
+| ------------------------- | ----------: | ----------: | ----------: | --------: |
+| In-memory only            |       0.598 |       0.568 |       0.568 | **0.578** |
+| SQLite enabled (empty DB) |       0.564 |       0.571 |       0.575 | **0.570** |
+
+The observed **8 ms difference** is small relative to total process startup time and does not establish a performance advantage for SQLite. These startup measurements do not include restoration of nonempty worker records; worker-count scaling is evaluated separately below.
+
+[Startup comparison CSV](docs/benchmark-results/startup_comparison.csv) · [Startup comparison chart](docs/figures/persistence_startup_comparison.png)
+
+### 9.10 Recovery scaling with persisted worker count
+
+A temporary SQLite database was seeded with **1, 3, or 5 workers**. For each of **three trials per configuration**, middleware was started, restored workers were checked as _pending_, and each worker was re-registered through HTTP before routing eligibility was checked. The reported values are means across three trials.
+
+| Persisted workers | Startup to `/health` (s) | Batch re-registration (s) | Registry routing eligibility (s) |
+| ----------------: | -----------------------: | ------------------------: | -------------------------------: |
+|                 1 |                **0.573** |                     0.007 |                            0.030 |
+|                 3 |                **0.578** |                     0.030 |                            0.047 |
+|                 5 |                **0.568** |                     0.061 |                            0.065 |
+
+Startup remained near 0.57 seconds across these small worker counts. Total batch re-registration time increased as worker count grew. The routing-eligibility check measures appearance in `GET /routing/candidates`, **not** actual successful inference through separately running worker processes. Registration and eligibility timings start **after** the middleware health check; do not add or compare them to the earlier short-outage recovery durations without accounting for different experiments and event origins.
+
+All **9 configurations/trials** completed successfully, with the expected number of pending records restored and registered workers becoming eligible.
+
+[Recovery scaling CSV](docs/benchmark-results/recovery_worker_scaling.csv) · [Recovery scaling chart](docs/figures/recovery_worker_scaling.png)
+
+### 9.11 Sequential versus concurrent registry updates
+
+Each of three trials registered and updated **10 workers** using either sequential requests or a `ThreadPoolExecutor` with up to **8 concurrent HTTP clients**. The benchmark used temporary middleware instances with SQLite enabled, verified the resulting registry count, and recorded completed operations per second.
+
+| Operation         | Sequential throughput (ops/s) | Concurrent throughput (ops/s) | Concurrent / sequential |
+| ----------------- | ----------------------------: | ----------------------------: | ----------------------: |
+| Registration      |                     **96.24** |                    **192.52** |               **2.00x** |
+| Heartbeat updates |                     **85.91** |                    **185.84** |               **2.16x** |
+
+In this local, small-batch test, concurrent requests achieved roughly twice the throughput. The result reflects HTTP request overlap and middleware execution under the configured workload; it does **not** prove that SQLite writes execute in parallel or that the same speedup holds for larger clusters. These figures are the arithmetic mean of each trial's measured throughput.
+
+[Concurrent updates CSV](docs/benchmark-results/concurrent_updates.csv) · [Concurrent updates chart](docs/figures/concurrent_registry_updates.png)
+
+### 9.12 Verification and leader-independent recovery
+
+The final verification completed successfully:
+
+| Check                                                    | Result                                        |
+| -------------------------------------------------------- | --------------------------------------------- |
+| Short-outage CSV validation                              | **5/5** trials valid, 0 reported failures     |
+| Extended-outage CSV validation                           | **5/5** trials valid, 0 reported failures     |
+| SQLite startup benchmark                                 | **3 trials per mode** completed               |
+| Recovery scaling                                         | **3 trials each** at 1, 3, and 5 workers      |
+| Sequential/concurrent registry operations                | **3 trials per mode per operation** completed |
+| Local restart recovery without an active advisory leader | **1/1 unit test passed**                      |
+| Full Python regression suite                             | **209/209 tests passed**, 0 failures          |
+| Generated evaluation figures                             | **9 PNG charts**                              |
+
+The leader-independent test simulates the absence of an elected advisory leader, restores a pending local worker from SQLite, re-registers it, and confirms recovery completion and routing-candidate eligibility. This demonstrates that the **local recovery path** does not require leader status, but is **not** a live three-node leader-crash or network-partition test.
+
+**Validation scope:** The CSV checker verifies headers, five trials per restart scenario, finite nonnegative durations, zero reported assertion failures, and the short-outage milestone ordering. It does not independently audit every recorded timestamp against full middleware and worker log archives. A full time-series measurement of temporary registry inconsistencies during gossip has not been collected.
+
+### 9.13 Figures and published benchmark data
+
+The following nine figures were generated from the published restart CSVs, existing benchmark aggregate summaries, and new local performance measurements. Gossip and leader charts use **aggregated historical measurements**, not reconstructed individual trials.
+
+| Figure                                                                       | Description                                                      |
+| ---------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| [Short-outage trials](docs/figures/short_outage_trials.png)                  | Restart, recovery, and convergence milestones across five trials |
+| [Short-outage timeline](docs/figures/short_outage_timeline.png)              | Mean cumulative milestones after restart                         |
+| [Extended-outage trials](docs/figures/long_outage_trials.png)                | Failover, restart, and remote-discovery durations                |
+| [Restart comparison](docs/figures/restart_comparison.png)                    | Short- and extended-outage restart means and sample SD           |
+| [Gossip convergence](docs/figures/gossip_convergence.png)                    | Mean and P95 registration, update, and tombstone convergence     |
+| [Leader-failure milestones](docs/figures/leader_failure_milestones.png)      | Observed advisory leader replacement and inference milestones    |
+| [SQLite startup comparison](docs/figures/persistence_startup_comparison.png) | Empty SQLite database versus in-memory startup                   |
+| [Worker-count recovery scaling](docs/figures/recovery_worker_scaling.png)    | Startup, batch re-registration, and candidate eligibility        |
+| [Concurrent registry updates](docs/figures/concurrent_registry_updates.png)  | Sequential/concurrent HTTP throughput                            |
+
+![Mean short-outage recovery timeline](docs/figures/short_outage_timeline.png)
+
+![Recovery scaling by number of persisted workers](docs/figures/recovery_worker_scaling.png)
+
+All curated CSVs are stored under `docs/benchmark-results/`. Raw trial output and logs remain in the Git-ignored `results/` directory. The original worker-failure, leader-failure, gossip-convergence, and SQLite microbenchmark tables above come from earlier runs; see their corresponding curated CSVs where included in the repository.
+
+### 9.14 Reproduce the benchmarks and charts
+
+All commands below run from the repository root with the virtual environment active. **Multi-node Bash failure tests intentionally stop processes**: only run them when the normal cluster is stopped and required ports are free.
 
 ```bash
-# Requires a healthy multi-worker cluster; crashes worker-1
-python scripts/run_worker_failure_trials.py
+# Runs unit tests; does not require a running cluster
+python -m unittest discover -s tests -p 'test_*.py' -v
 
-# Requires three healthy middleware nodes and compatible workers;
-# intentionally crashes middleware-3
-python scripts/benchmark_leader_failure.py --trial 1
+# Validate the committed short- and extended-outage CSV files
+python scripts/validate_fault_tolerance_results.py
 
-# Requires three healthy middleware nodes; injects controlled gossip records
-python scripts/benchmark_gossip_convergence.py --trial 1
+# Simulated leader unavailability, not a multi-node failure
+python -m unittest discover -s tests -p 'test_recovery_without_leader.py' -v
 
-# Uses in-process registries and temporary SQLite databases; no cluster needed
+# Real temporary HTTP middleware processes with dynamic ports
+python scripts/benchmark_recovery_gaps.py --trials 3 --workers 1,3,5 --concurrent-workers 10
+
+# In-process SQLite versus memory microbenchmark
 python scripts/benchmark_persistence_overhead.py --trials 5 --operations 50 --workers 8
 
-# Starts/stops a temporary cluster; requires free middleware/worker ports
+# Generate or refresh docs/figures/*.png (requires matplotlib)
+python -m pip install matplotlib
+python scripts/plot_fault_tolerance_results.py
+```
+
+Existing multi-node fault-tolerance benchmarks:
+
+```bash
+# Requires a healthy running cluster; intentionally terminates worker-1
+python scripts/run_worker_failure_trials.py
+
+# Requires three healthy middleware nodes; intentionally terminates middleware-3
+python scripts/benchmark_leader_failure.py --trial 1
+
+# Requires healthy middleware peers; injects synthetic registry updates
+python scripts/benchmark_gossip_convergence.py --trial 1
+
+# Each test starts/stops a local cluster; uses fixed middleware/worker ports
 PYTHON=python bash scripts/test_restart_recovery.sh
 PYTHON=python bash scripts/test_long_outage_recovery.sh
 ```
 
-Raw routing benchmark output is written to `results/routing/`; earlier fault-tolerance and SQLite microbenchmark output is written to `results/fault_tolerance/`. The two restart tests append to `results/restart_recovery.csv` and `results/long_outage_recovery.csv`, respectively. The entire `results/` directory is ignored by Git; selected five-trial CSVs are published separately under `docs/benchmark-results/`. The test/benchmark setup is local, so wall-clock delays, OS scheduling, process startup, polling, and host performance all affect results.
+The new benchmark produces `results/fault_tolerance/startup_comparison.csv`, `recovery_worker_scaling.csv`, and `concurrent_updates.csv`, plus temporary middleware logs. These CSVs were copied to `docs/benchmark-results/` for publication. The restart tests append their raw trial rows to `results/restart_recovery.csv` and `results/long_outage_recovery.csv`. The routing comparison uses `results/routing/`.
+
+**Benchmark interpretation:** These are local Flask simulations using simulated AI workloads and loopback networking. Some tests use `time.perf_counter()` for elapsed durations while the shell-based restart tests use wall-clock observations; no distributed clock synchronization is claimed. Results vary with host performance, process scheduling, polling intervals, worker heartbeat settings, and gossip randomness. Sample sizes are small (three or five trials), and no uninterrupted-service guarantee under arbitrary failures is implied.
 
 ## 10. Project Structure
 
@@ -489,15 +605,23 @@ distributed_middleware/
 │       ├── worker.py
 │       ├── heartbeat.py
 │       └── metrics.py
-├── scripts/                  # Cluster launch, tests, and benchmarks
+├── scripts/
+│   ├── start_middleware_nodes.sh
+│   ├── start_workers.sh
 │   ├── test_restart_recovery.sh
-│   └── test_long_outage_recovery.sh
-├── tests/                    # Unit and regression tests
+│   ├── test_long_outage_recovery.sh
+│   ├── benchmark_recovery_gaps.py
+│   ├── validate_fault_tolerance_results.py
+│   └── plot_fault_tolerance_results.py
+├── tests/
+│   ├── test_recovery_without_leader.py
+│   └── ...                      # Other unit and regression tests
 └── docs/
-    └── benchmark-results/     # Curated five-trial CSVs
+    ├── benchmark-results/       # Curated benchmark CSVs
+    └── figures/                 # Nine benchmark PNG figures
 ```
 
-The `run/`, `logs/`, `results/`, and local database directories are generated during execution where needed.
+The repository also includes other benchmark and test scripts. The `run/`, `logs/`, `results/`, and local `data/` database directories are generated during execution and are not committed. The three new benchmark CSVs and selected original trial CSVs are published in `docs/benchmark-results/`.
 
 ## 11. Division of Work
 
@@ -522,6 +646,9 @@ The division above describes the principal areas of responsibility. Shared integ
 - Advisory leader election does not implement quorum consensus, fencing, or guaranteed single leadership during partitions.
 - SQLite persistence and middleware restart recovery are integrated and tested locally; they do not guarantee recovery under disk corruption, permanent storage failure, or arbitrary network partitions.
 - Registry persistence and gossip do not by themselves guarantee that a recovered worker is reachable; revalidation is required before routing. An unresolved local worker may cause an expected recovery timeout even when remote inference is available.
+- Recovery with an unavailable leader was tested with simulated advisory-leader state; a live multi-node leader-outage recovery experiment and full partition tests were not performed.
+- The new scaling and concurrency measurements were limited to 1–5 persisted workers and 10 HTTP operation targets; routing eligibility does not itself prove worker inference reachability.
+- Full log-to-CSV timestamp audits and time-series measurements of temporary inconsistent middleware registry views remain outside the current test coverage.
 - The Bash process scripts can encounter PID differences on Windows/Git Bash; verify process ownership when cleaning up a cluster.
 
 ## 13. Troubleshooting
