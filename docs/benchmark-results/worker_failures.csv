@@ -1,0 +1,2 @@
+trial,timestamp_utc,failed_worker,survivor_worker,detection_seconds,first_success_seconds,confirmed_retry_seconds,post_detection_success_seconds,inference_requests,inference_failures,detected,service_available
+1,2026-12-01T08:10:28.656334+00:00,worker-1,worker-2,29.771669100002327,1.1647028000006685,3.9242885999992723,30.276962600000843,33,0,True,True

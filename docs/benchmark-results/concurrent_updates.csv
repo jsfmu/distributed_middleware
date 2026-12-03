@@ -1,0 +1,13 @@
+trial,mode,phase,workers,elapsed_s,operations_s,successes,failures
+1,sequential,registration,10,0.0928,107.785,10,0
+1,sequential,heartbeat,10,0.1838,54.417,10,0
+1,concurrent,registration,10,0.0534,187.347,10,0
+1,concurrent,heartbeat,10,0.0534,187.123,10,0
+2,sequential,registration,10,0.1256,79.597,10,0
+2,sequential,heartbeat,10,0.0883,113.262,10,0
+2,concurrent,registration,10,0.0513,195.014,10,0
+2,concurrent,heartbeat,10,0.0535,186.776,10,0
+3,sequential,registration,10,0.0987,101.33,10,0
+3,sequential,heartbeat,10,0.1111,90.045,10,0
+3,concurrent,registration,10,0.0512,195.204,10,0
+3,concurrent,heartbeat,10,0.0545,183.612,10,0

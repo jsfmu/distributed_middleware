@@ -1,0 +1,6 @@
+workers,new_owner,failover_s,restart_s,remote_discovery_s,timeout_observed_s,failures
+3,middleware-1,10.191,1.730,0.549,45.018,0
+3,middleware-1,10.166,1.759,1.744,45.007,0
+3,middleware-1,10.180,1.747,2.866,45.039,0
+3,middleware-1,10.156,1.739,1.711,45.142,0
+3,middleware-1,10.179,1.748,1.710,45.095,0
