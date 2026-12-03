@@ -2,6 +2,7 @@ import sys
 import copy
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -172,6 +173,51 @@ class TestMiddlewareRecovery(RestartHarness):
         self.assertTrue(status["grace_expired"])
         self.assertFalse(status["recovery_complete"])
         self.assertTrue(status["recovery_timed_out"])
+
+    def test_registration_rolls_back_on_persistence_failure(self):
+        middleware.recover_from_disk(self.db)
+
+        before = copy.deepcopy(middleware.worker_registry)
+
+        # Simulate a failed SQLite write.
+        with patch.object(
+            middleware.replicated_registry,
+            "sync_local_workers",
+            side_effect=middleware.PersistenceError("simulated SQLite failure")
+        ):
+            response = self.register()
+
+        # Registration must fail without modifying the worker registry.
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(middleware.worker_registry, before)
+        self.assertEqual(
+            middleware.replicated_registry.replication_snapshot()["local_workers"],
+            []
+        )
+
+    def test_heartbeat_rolls_back_on_persistence_failure(self):
+        middleware.recover_from_disk(self.db)
+
+        # Register a worker successfully first.
+        self.assertEqual(self.register().status_code, 201)
+        before = copy.deepcopy(middleware.worker_registry)
+
+        # Simulate a failed SQLite write during heartbeat processing.
+        with patch.object(
+            middleware.replicated_registry,
+            "sync_local_workers",
+            side_effect=middleware.PersistenceError("simulated SQLite failure")
+        ):
+            response = self.client.post("/heartbeat", json={
+                "worker_id": "worker-1",
+                "active_requests": 3,
+                "capacity": 8,
+                "cpu_load_1m": 2.5
+            })
+
+        # Heartbeat must fail and preserve the previous worker state.
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(middleware.worker_registry, before)
 
 
 class TestDuplicateAndOwnership(RestartHarness):

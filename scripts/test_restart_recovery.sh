@@ -24,9 +24,10 @@ json_get() {
 }
 
 infer_worker_id() {
-    curl -s -X POST "http://$HOST:$1/infer" -H 'Content-Type: application/json' \
+    curl -sf -X POST "http://$HOST:$1/infer" \
+        -H 'Content-Type: application/json' \
         -d '{"model":"llama","input":"test"}' |
-        "$PYTHON" -c 'import json,sys; print(json.load(sys.stdin).get("worker_id",""))' 2>/dev/null
+        "$PYTHON" -c 'import json,sys; d=json.load(sys.stdin); print(d.get("worker_id", "") if "error" not in d else "")' 2>/dev/null
 }
 
 # wait_until SECONDS COMMAND...: retry COMMAND once per second

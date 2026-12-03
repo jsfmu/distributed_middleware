@@ -1153,7 +1153,6 @@ def infer():
 # ----------------------------------------------------------------------
 
 @app.post("/heartbeat")
-@app.post("/heartbeat")
 def receive_heartbeat():
     data = request.get_json(silent=True) or {}
     worker_id = data.get("worker_id")
