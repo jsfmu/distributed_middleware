@@ -144,7 +144,7 @@ class TestMiddlewareRecovery(RestartHarness):
         self.assertTrue(status["recovery_complete"])
         self.assertIn("worker-1", status["reverified_workers"])
 
-    def test_recovery_completes_after_grace_when_worker_moved(self):
+    def test_recovery_timeout_does_not_count_as_success(self):
         middleware.recover_from_disk(self.db)
         self.register()
         middleware.worker_registry.clear()
@@ -155,7 +155,8 @@ class TestMiddlewareRecovery(RestartHarness):
         middleware.recovery_state["restored_at"] -= middleware.replicated_registry.remote_ttl + 1
         status = self.client.get("/recovery/status").get_json()
         self.assertTrue(status["grace_expired"])
-        self.assertTrue(status["recovery_complete"])
+        self.assertFalse(status["recovery_complete"])
+        self.assertTrue(status["recovery_timed_out"])
 
 
 class TestDuplicateAndOwnership(RestartHarness):
