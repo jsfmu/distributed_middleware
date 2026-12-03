@@ -163,7 +163,7 @@ app = Flask(__name__)
 # ----------------------------------------------------------------------
 
 worker_registry = {}
-registry_lock = threading.Lock()
+registry_lock = threading.RLock()
 
 # Gossip received from other middleware nodes
 # Kept separate from the local worker registry
@@ -231,10 +231,20 @@ def register_worker():
     )
 
     with registry_lock:
+        previous = copy.deepcopy(worker_registry.get(worker["worker_id"]))
         worker_registry[worker["worker_id"]] = worker
 
-    # Sync local worker state into the versioned replicated registry
-    sync_local_replication()
+        try:
+            sync_local_replication()
+        except PersistenceError:
+            if previous is None:
+                worker_registry.pop(worker["worker_id"], None)
+            else:
+                worker_registry[worker["worker_id"]] = previous
+
+            return jsonify({
+                "error": "persistence unavailable"
+            }), 503
 
     if was_pending:
         with recovery_lock:
@@ -893,6 +903,7 @@ def sync_local_replication():
             with recovery_lock:
                 recovery_state["persistence_errors"] += 1
             print(f"[RECOVERY] node={NODE_ID} persistence write failed: {exc}")
+            raise
 
 
 @app.get("/replication/workers")
@@ -1140,6 +1151,7 @@ def infer():
 # ----------------------------------------------------------------------
 
 @app.post("/heartbeat")
+@app.post("/heartbeat")
 def receive_heartbeat():
     data = request.get_json(silent=True) or {}
     worker_id = data.get("worker_id")
@@ -1154,20 +1166,27 @@ def receive_heartbeat():
                 "worker_id": worker_id
             }), 404
 
+        previous = copy.deepcopy(worker_registry[worker_id])
+
         worker_registry[worker_id]["last_heartbeat"] = time.time()
         worker_registry[worker_id]["status"] = "healthy"
         worker_registry[worker_id]["active_requests"] = data.get("active_requests", 0)
         worker_registry[worker_id]["capacity"] = data.get("capacity")
         worker_registry[worker_id]["cpu_load_1m"] = data.get("cpu_load_1m")
 
-    # Sync local worker state into the versioned replicated registry
-    sync_local_replication()
+        try:
+            # Sync local worker state into the versioned replicated registry
+            sync_local_replication()
+        except PersistenceError:
+            worker_registry[worker_id] = previous
+            return jsonify({
+                "error": "persistence unavailable"
+            }), 503
 
     print(
         f"[HEARTBEAT] worker={worker_id} "
         f"load={data.get('active_requests', 0)}"
     )
-
 
     return jsonify({
         "message": "heartbeat received",
