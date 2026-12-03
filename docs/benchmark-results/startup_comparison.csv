@@ -1,0 +1,7 @@
+trial,mode,startup_s
+1,memory,0.5976
+1,sqlite_empty,0.5638
+2,sqlite_empty,0.5712
+2,memory,0.5683
+3,memory,0.5678
+3,sqlite_empty,0.5746
