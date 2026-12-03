@@ -47,17 +47,17 @@ Remote worker routing is **opt-in**: start middleware with `--distributed-routin
 
 ## 2. Implemented Features
 
-| Component                         | Function                                                                                                                                              |
-| --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Worker registration and discovery | Records worker ID, address, supported models, capacity, and metadata; selects model-compatible workers.                                               |
-| Heartbeats and failure detection  | Workers periodically report liveness and active request counts; a timed-out worker becomes unavailable.                                               |
-| Load-aware routing                | Supports `round_robin`, `least_loaded`, `capacity_aware`, `power_of_two`, and `adaptive`.                                                             |
-| Distributed inference routing     | Routes to eligible local or replicated remote workers; retries connection-establishment failures when safe.                                           |
-| Middleware peer discovery         | Discovers peers and monitors their availability.                                                                                                      |
-| Gossip                            | Exchanges worker state with randomly selected peers for eventual dissemination.                                                                       |
-| Versioned replication             | Keeps owner-tagged worker records and tombstones; rejects stale updates to prevent deleted-state resurrection.                                        |
-| Leader election                   | Elects the highest-priority healthy middleware node for **advisory** coordination.                                                                    |
-| SQLite registry persistence       | Provides durable registry snapshot storage, validation, and restoration APIs. Full middleware startup/recovery wiring is being integrated separately. |
+| Component                                | Function                                                                                                                                        |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| Worker registration and discovery        | Records worker ID, address, supported models, capacity, and metadata; selects model-compatible workers.                                         |
+| Heartbeats and failure detection         | Workers periodically report liveness and active request counts; a timed-out worker becomes unavailable.                                         |
+| Load-aware routing                       | Supports `round_robin`, `least_loaded`, `capacity_aware`, `power_of_two`, and `adaptive`.                                                       |
+| Distributed inference routing            | Routes to eligible local or replicated remote workers; retries connection-establishment failures when safe.                                     |
+| Middleware peer discovery                | Discovers peers and monitors their availability.                                                                                                |
+| Gossip                                   | Exchanges worker state with randomly selected peers for eventual dissemination.                                                                 |
+| Versioned replication                    | Keeps owner-tagged worker records and tombstones; rejects stale updates to prevent deleted-state resurrection.                                  |
+| Leader election                          | Elects the highest-priority healthy middleware node for **advisory** coordination.                                                              |
+| SQLite registry persistence and recovery | Persists versioned registry snapshots per middleware node; restores state on restart with worker re-verification and recovery status reporting. |
 
 ### Distributed mechanisms
 
@@ -66,11 +66,15 @@ Remote worker routing is **opt-in**: start middleware with `--distributed-routin
 - **Versioned replication:** Worker state includes its owning middleware node and a monotonically increasing version. Merge logic rejects stale updates and retains newer deletion tombstones to prevent resurrection.
 - **Failure handling:** Worker heartbeat timeouts mark failed workers unavailable, while per-request routing can retry a different worker after safe connection-establishment failures. Peer health drives leader reelection.
 - **Advisory leader election:** The highest-priority healthy node (normally `middleware-3` in a three-node cluster) is selected for diagnostics. No quorum or distributed write lock is implied.
-- **Persistence:** `PersistentRegistryStore` saves and restores validated SQLite snapshots for a node-owned versioned registry.
+- **Persistence and restart recovery:** `PersistentRegistryStore` saves validated SQLite snapshots per middleware node. On restart, local workers remain pending until re-registration, while restored remote workers require fresh gossip before routing.
 
-### Persistence integration (in progress)
+### Persistence and automatic restart recovery
 
-SQLite-backed registry storage and tests are complete and merged. Integration with middleware startup and automatic restart recovery is still in progress.
+Each middleware node stores its versioned registry state in a separate SQLite database, including local and remote worker records, deletion tombstones, and local version counters. Persistence is enabled by default; start middleware with `--no-persistence` to use only in-memory registry state. The cluster scripts use `DATA_DIR` (default: `data/`) for each node's database.
+
+After a restart, records restored from disk are **not immediately trusted as live workers**. Local workers remain pending until they re-register, and restored remote workers require fresh gossip before they become eligible for distributed routing. Persistent version counters and tombstones protect against resetting versions or resurrecting stale deletions. If a registry update cannot be written to SQLite, registration and heartbeat requests return HTTP 503 and roll back their in-memory changes instead of acknowledging a failed save.
+
+`GET /recovery/status` reports restored-record counts, pending local workers, unverified remote records, re-verified workers, and recovery status. `recovery_complete` means no unverified records remain; `recovery_timed_out` reports that the grace period expired with unresolved records. A recovery timeout does **not** by itself mean inference is unavailable. Both short-outage recovery and recovery after worker migration are tested in Section 9.
 
 **Limits of the design:** Leader election is not a quorum/consensus protocol and does not guarantee a unique leader under network partitions. Worker capacities are scheduling metadata, not enforced concurrency limits. Routing retries avoid ambiguous failures that could duplicate execution. Remote routing is restricted to known owners and an explicitly allowed address/port range by default.
 
@@ -143,6 +147,7 @@ curl http://127.0.0.1:8002/health
 curl http://127.0.0.1:8000/workers
 curl http://127.0.0.1:8000/peers
 curl http://127.0.0.1:8000/replication/workers
+curl http://127.0.0.1:8000/recovery/status
 curl http://127.0.0.1:8000/election/status
 ```
 
@@ -257,6 +262,7 @@ Because the rules are ordered, the capacity-aware branch can take priority over 
 | `GET /gossip/received`                | Received gossip snapshots for inspection.                              |
 | `GET /gossip/workers`                 | Consolidated gossip view.                                              |
 | `GET /replication/workers`            | Versioned local records, remote records, and tombstones.               |
+| `GET /recovery/status`                | Restored records, pending verification, completion, and timeout flags. |
 | `GET /routing/candidates?model=llama` | Workers eligible for local/remote inference routing.                   |
 | `GET /election/status`                | Local advisory election state.                                         |
 | `GET /election/coordination`          | Read-only diagnostic on the active leader; nonleaders return an error. |
@@ -278,16 +284,24 @@ Run the SQLite registry persistence-specific tests:
 PYTHON=python bash scripts/test_persistent_registry.sh
 ```
 
-The repository also provides integration scripts for multiple middleware nodes and leader election:
+The repository also provides integration scripts for multiple middleware nodes, leader election, and middleware recovery:
 
 ```bash
 EXPECT_GOSSIP=1 PYTHON=python bash scripts/test_multi_node.sh all
 PYTHON=python bash scripts/test_leader_election.sh
+
+# Short outage: worker returns to its original middleware
+PYTHON=python bash scripts/test_restart_recovery.sh
+
+# Extended outage: worker fails over before its middleware returns
+PYTHON=python bash scripts/test_long_outage_recovery.sh
 ```
 
-Typical test coverage includes registry validation, stale/duplicate replication updates, tombstones, peer discovery, election announcements, distributed inference routing, SQLite snapshot integrity, rollback on storage failure, metrics, and all five scheduling policies.
+Each restart scenario starts a temporary local cluster, injects a middleware failure, records its metrics in `results/`, and stops its processes. Run only one cluster integration test at a time.
 
-The Bash integration tests launch and terminate processes. Run them against a **clean cluster**, and confirm the required ports are available first. The current `common.sh` relies on `lsof` for port checks; some Windows Git Bash installations do not include `lsof`, and PID-file-based termination may not stop native Windows listener PIDs. For that environment, prefer direct Python tests and verify the port owners before running destructive integration tests. Do **not** assume `stop_all.sh` succeeded based only on its output.
+Typical test coverage includes registry validation, stale/duplicate replication updates, tombstones, peer discovery, election announcements, distributed inference routing, SQLite snapshot integrity, registration/heartbeat rollback on storage failure, restart recovery, metrics, and all five scheduling policies. The final regression run completed **208 tests with 0 failures**.
+
+The Bash integration tests launch and terminate processes. Run them against a **clean cluster**, and confirm the required ports are available first. The current `common.sh` uses a Python socket connection check for occupied ports, but PID-file-based termination may still fail to stop native Windows listener PIDs. For that environment, prefer direct Python tests and verify the port owners before running destructive integration tests. Do **not** assume `stop_all.sh` succeeded based only on its output.
 
 ### Manual verification scenarios
 
@@ -375,11 +389,61 @@ The `VersionedWorkerRegistry` library was benchmarked with **8 simulated worker 
 | Direct SQLite snapshot save |                 N/A |           3.6872 |      N/A |
 | Direct SQLite snapshot load |                 N/A |           1.0297 |      N/A |
 
-SQLite adds a large **relative** cost compared with very fast in-memory updates, but the measured operations averaged several milliseconds. The persistence library provides durable snapshots and restoration primitives; **end-to-end middleware restart recovery is not measured by this microbenchmark**.
+SQLite adds a large **relative** cost compared with very fast in-memory updates, but the measured operations averaged several milliseconds. The persistence library provides durable snapshots and restoration primitives. **End-to-end middleware restart recovery is measured separately in Sections 9.6 and 9.7**, not by this microbenchmark.
 
-### 9.6 Benchmark commands and result locations
+### 9.6 Middleware restart and recovery (short outage)
 
-The following scripts were developed for the Phase 12 fault-tolerance branch. **Check that they are present in your checked-out branch before running them** (they may not all be merged into `main`):
+A three-middleware, three-worker cluster was tested with SQLite persistence enabled. In each of **five independent trials**, middleware-2 was terminated and restarted after a short outage, before worker-2 permanently failed over to another middleware. The benchmark checks database restoration, successful worker re-registration, retained version counters, continued inference through a surviving middleware, rejoin convergence, and advisory leader agreement.
+
+| Metric              |  Mean (s) | Min (s) | Max (s) | Sample std. dev. (s) |
+| ------------------- | --------: | ------: | ------: | -------------------: |
+| Middleware restart  | **1.779** |   1.755 |   1.814 |                0.022 |
+| Recovery completion | **4.382** |   2.143 |   6.676 |                1.793 |
+| Cluster convergence | **4.927** |   2.684 |   7.213 |                1.788 |
+
+**Results:** All **5/5 trials** passed (**0 failed checks**). Middleware-2 restored its previous local worker record from SQLite; worker-2 re-registered, allowing recovery to complete. The worker's version increased after restart rather than resetting. Sampled inference requests continued succeeding via surviving middleware during the outage, and the restarted middleware eventually rejoined a converged three-node cluster.
+
+Startup time was consistent across trials, while recovery and convergence varied more. Worker re-registration, gossip timing, and scheduling may contribute, but the experiment does not isolate these causes. **All three durations are measured from the restart trigger**; recovery and convergence durations are cumulative, not additional delays to sum.
+
+### 9.7 Extended middleware outage and worker failover
+
+To test a different recovery outcome, middleware-2 remained offline until worker-2 detected the failure and re-registered with a surviving middleware. Middleware-2 then restarted with its original SQLite database, containing an old local record for worker-2. The test verified that this record stayed pending rather than becoming an active local worker, that fresh gossip discovered the worker under its new owner, and that remote inference routing remained functional.
+
+The experiment used the same **three-middleware, three-worker** configuration for **five independent trials**.
+
+| Metric                                |   Mean (s) | Min (s) | Max (s) | Sample std. dev. (s) |
+| ------------------------------------- | ---------: | ------: | ------: | -------------------: |
+| Worker failover                       | **10.174** |  10.156 |  10.191 |                0.014 |
+| Middleware restart                    |  **1.745** |   1.730 |   1.759 |                0.011 |
+| Remote worker discovery after restart |  **1.716** |   0.549 |   2.866 |                0.819 |
+| Recovery timeout observed             | **45.060** |  45.007 |  45.142 |                0.057 |
+
+**Results:** All **5/5 trials** passed (**0 failed checks**). Worker-2 moved to middleware-1 in every trial. Both surviving middleware nodes continued serving sampled inference requests. After middleware-2 restarted, its former local worker remained unverified and non-routable locally. Fresh gossip revealed worker-2's new owner, and middleware-2 successfully routed inference remotely.
+
+At the configured **45-second recovery grace period**, middleware-2 reported `recovery_timed_out = true` and `recovery_complete = false`, reflecting unresolved old local ownership rather than a successful local recovery. **This timeout is expected, not a 45-second service outage**: inference succeeded through the restarted middleware before and after the timeout observation.
+
+### 9.8 Restart-recovery comparison and raw data
+
+| Property                                   | Short outage                          | Extended outage                  |
+| ------------------------------------------ | ------------------------------------- | -------------------------------- |
+| Worker-2 behavior                          | Re-registers with original middleware | Migrates to middleware-1         |
+| SQLite state restored                      | Yes                                   | Yes                              |
+| Mean middleware restart                    | 1.779 s                               | 1.745 s                          |
+| Local recovery result                      | Completed after verification          | Remains pending; later times out |
+| Old local worker made immediately routable | No                                    | No                               |
+| Remote routing after restart               | Functional                            | Functional for migrated worker   |
+| Successful trials                          | **5/5**                               | **5/5**                          |
+
+These cases demonstrate two distinct recovery paths: a short outage can complete local re-verification, whereas a longer outage can change worker ownership. In both cases, restored records are checked before being trusted for routing. The tests validate controlled local failures, not arbitrary simultaneous failures or network partitions, and do not establish a continuous uptime percentage.
+
+The curated CSV files below contain the exact per-trial measurements used in these tables:
+
+- [Short-outage restart recovery — five trials](docs/benchmark-results/restart_recovery_5_trials.csv)
+- [Extended-outage worker failover — five trials](docs/benchmark-results/long_outage_recovery_5_trials.csv)
+
+### 9.9 Benchmark commands and result locations
+
+The following scripts were developed for the fault-tolerance branch. **Check that they are present in your checked-out branch before running them** (they may not all be merged into `main`):
 
 ```bash
 # Requires a healthy multi-worker cluster; crashes worker-1
@@ -394,9 +458,13 @@ python scripts/benchmark_gossip_convergence.py --trial 1
 
 # Uses in-process registries and temporary SQLite databases; no cluster needed
 python scripts/benchmark_persistence_overhead.py --trials 5 --operations 50 --workers 8
+
+# Starts/stops a temporary cluster; requires free middleware/worker ports
+PYTHON=python bash scripts/test_restart_recovery.sh
+PYTHON=python bash scripts/test_long_outage_recovery.sh
 ```
 
-Raw routing benchmark output is written to `results/routing/`; fault-tolerance and SQLite microbenchmark output is written to `results/fault_tolerance/`. These directories are ignored by Git. The test/benchmark setup is local, so wall-clock delays, OS scheduling, process startup, polling, and host performance all affect results.
+Raw routing benchmark output is written to `results/routing/`; earlier fault-tolerance and SQLite microbenchmark output is written to `results/fault_tolerance/`. The two restart tests append to `results/restart_recovery.csv` and `results/long_outage_recovery.csv`, respectively. The entire `results/` directory is ignored by Git; selected five-trial CSVs are published separately under `docs/benchmark-results/`. The test/benchmark setup is local, so wall-clock delays, OS scheduling, process startup, polling, and host performance all affect results.
 
 ## 10. Project Structure
 
@@ -422,24 +490,27 @@ distributed_middleware/
 │       ├── heartbeat.py
 │       └── metrics.py
 ├── scripts/                  # Cluster launch, tests, and benchmarks
+│   ├── test_restart_recovery.sh
+│   └── test_long_outage_recovery.sh
 ├── tests/                    # Unit and regression tests
-└── docs/                     # Project documentation
+└── docs/
+    └── benchmark-results/     # Curated five-trial CSVs
 ```
 
 The `run/`, `logs/`, `results/`, and local database directories are generated during execution where needed.
 
 ## 11. Division of Work
 
-| Area                         | Yingyu Gu                                                                                         | Joseph                                                                                           |
-| ---------------------------- | ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| Worker processes and client  | Middleware integration and routing interfaces                                                     | Worker implementation, registration, metrics, heartbeat sending, simulated inference, and client |
-| Routing and failure handling | Routing strategies, distributed routing, retries/quarantine, heartbeat receiver, failure detector | Worker-side failure/reconnection behavior and workload tests                                     |
-| Middleware membership        | Peer management, gossip reception, state merging                                                  | Gossip transport/sending and integration support                                                 |
-| Replication and consistency  | Versioned registry integration, remote state handling                                             | Replication versions and conflict-resolution logic                                               |
-| Leader election              | Priority-based advisory election and leader failover logic                                        | Crash/restart testing and integration support                                                    |
-| Persistence and recovery     | SQLite snapshot store, registry persistence integration and tests                                 | Middleware startup/restart recovery integration                                                  |
-| Evaluation                   | Worker/leader failure, gossip convergence, SQLite overhead                                        | Routing performance, throughput, concurrency, scalability                                        |
-| Shared work                  | Architecture, integration, debugging, demonstrations, final documentation                         | Architecture, integration, debugging, demonstrations, final documentation                        |
+| Area                         | Yingyu Gu                                                                                          | Joseph                                                                                           |
+| ---------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| Worker processes and client  | Middleware integration and routing interfaces                                                      | Worker implementation, registration, metrics, heartbeat sending, simulated inference, and client |
+| Routing and failure handling | Routing strategies, distributed routing, retries/quarantine, heartbeat receiver, failure detector  | Worker-side failure/reconnection behavior and workload tests                                     |
+| Middleware membership        | Peer management, gossip reception, state merging                                                   | Gossip transport/sending and integration support                                                 |
+| Replication and consistency  | Versioned registry integration, remote state handling                                              | Replication versions and conflict-resolution logic                                               |
+| Leader election              | Priority-based advisory election and leader failover logic                                         | Crash/restart testing and integration support                                                    |
+| Persistence and recovery     | SQLite snapshot store, registry persistence integration and tests                                  | Middleware startup/restart recovery integration                                                  |
+| Evaluation                   | Worker/leader failure, gossip convergence, SQLite overhead, short-/long-outage recovery evaluation | Routing performance, throughput, concurrency, scalability                                        |
+| Shared work                  | Architecture, integration, debugging, demonstrations, final documentation                          | Architecture, integration, debugging, demonstrations, final documentation                        |
 
 The division above describes the principal areas of responsibility. Shared integration and review involved both team members.
 
@@ -449,8 +520,8 @@ The division above describes the principal areas of responsibility. Shared integ
 - Experiments use local loopback networking, so they do not establish WAN-scale performance.
 - Gossip provides eventual convergence, not immediate agreement between middleware nodes.
 - Advisory leader election does not implement quorum consensus, fencing, or guaranteed single leadership during partitions.
-- SQLite persistence of registry snapshots is implemented, but full middleware startup/restart integration and measured end-to-end recovery must be confirmed separately.
-- Registry persistence and gossip do not by themselves guarantee that a recovered worker is reachable; revalidation is required before routing.
+- SQLite persistence and middleware restart recovery are integrated and tested locally; they do not guarantee recovery under disk corruption, permanent storage failure, or arbitrary network partitions.
+- Registry persistence and gossip do not by themselves guarantee that a recovered worker is reachable; revalidation is required before routing. An unresolved local worker may cause an expected recovery timeout even when remote inference is available.
 - The Bash process scripts can encounter PID differences on Windows/Git Bash; verify process ownership when cleaning up a cluster.
 
 ## 13. Troubleshooting
@@ -461,6 +532,8 @@ The division above describes the principal areas of responsibility. Shared integ
 
 **Nodes disagree immediately after startup:** Allow time for peer discovery, gossip, and leader election; check `/peers`, `/replication/workers`, and `/election/status` on each node.
 
+**Recovery reports pending workers or timeout:** Check `/recovery/status`. Local records restored from SQLite require worker re-registration before they become locally routable. If the worker failed over to another middleware, the old owner can retain an unresolved local record and report `recovery_timed_out = true` even though the cluster continues serving inference. Check `/replication/workers` and `/routing/candidates?model=llama` for the worker's current owner.
+
 **Restarted process does not bind its port:** `stop_all.sh` may have left a native Windows process running. From Git Bash on Windows, inspect port ownership using `netstat -ano | findstr ":8000"` (or `:8001`, `:8002`, `:9101`, etc.) and the command line of the returned PID through PowerShell `Get-CimInstance Win32_Process`. **Only terminate PIDs after confirming they belong to this project**; avoid killing every Python process or assuming stale `run/*.pid` files correspond to native listener PIDs.
 
 **Need a different Python executable:** Prefix scripts with `PYTHON=python` or another appropriate interpreter path.
@@ -468,7 +541,3 @@ The division above describes the principal areas of responsibility. Shared integ
 **Workers register but remote inference does not work:** Remote routing is off unless `--distributed-routing` is set. Inspect `/routing/candidates?model=llama`, peer health, and the remote owner/host/port restrictions. Defaults allow `127.0.0.1` and worker ports `9100–9199`; external deployment needs explicitly configured trust and address restrictions.
 
 **Leader election seems inconsistent immediately after a crash:** Wait for the peer-discovery cycle, then inspect `/peers` and `/election/status` on **both** survivors. Advisory leadership is derived from their local health views and is not quorum consensus.
-
----
-
-**Course project:** CS249 Distributed Systems. The purpose of this system is to demonstrate resource discovery and allocation, gossip-based dissemination, versioned replication, fault detection, advisory leader election, and the durability/performance tradeoff in distributed middleware.
