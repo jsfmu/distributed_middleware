@@ -1,4 +1,4 @@
-]633;E;{     head -n 1 results/restart_recovery.csv\x3b     tail -n 5 results/restart_recovery.csv\x3b } > docs/benchmark-results/restart_recovery_5_trials.csv;d76ec1a5-be5d-49be-8d6b-d7fe9507db39]633;Cworkers,persistence,restart_s,recovery_s,convergence_s,failures
+workers,persistence,restart_s,recovery_s,convergence_s,failures
 3,on,1.777,6.676,7.213,0
 3,on,1.755,3.221,3.791,0
 3,on,1.814,2.143,2.684,0

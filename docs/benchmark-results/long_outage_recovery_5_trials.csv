@@ -1,4 +1,4 @@
-]633;E;{     head -n 1 results/long_outage_recovery.csv\x3b     tail -n 5 results/long_outage_recovery.csv\x3b } > docs/benchmark-results/long_outage_recovery_5_trials.csv;d76ec1a5-be5d-49be-8d6b-d7fe9507db39]633;Cworkers,new_owner,failover_s,restart_s,remote_discovery_s,timeout_observed_s,failures
+workers,new_owner,failover_s,restart_s,remote_discovery_s,timeout_observed_s,failures
 3,middleware-1,10.191,1.730,0.549,45.018,0
 3,middleware-1,10.166,1.759,1.744,45.007,0
 3,middleware-1,10.180,1.747,2.866,45.039,0
