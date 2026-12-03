@@ -23,6 +23,7 @@ from distributed_routing import (
 
 from gossip import start_gossip
 from election import LeaderElection
+from persistence import PersistentRegistryStore, PersistenceError
 
 HEARTBEAT_TIMEOUT = 30
 HEALTH_CHECK_INTERVAL = 1
@@ -105,6 +106,53 @@ leader_election = LeaderElection(
     on_announcement=broadcast_leader_announcement
 )
 
+persistence_store = None
+recovery_lock = threading.Lock()
+recovery_state = {
+    "enabled": False,
+    "db_path": None,
+    "restored_at": None,
+    "restored_local": 0,
+    "restored_remote": 0,
+    "restored_tombstones": 0,
+    "reverified_workers": [],
+    "persistence_errors": 0,
+}
+
+
+def recover_from_disk(db_path):
+    global persistence_store, replicated_registry
+
+    store = PersistentRegistryStore(db_path, NODE_ID)
+    registry = VersionedWorkerRegistry(NODE_ID, persistence_store=store)
+
+    snapshot = store.load_snapshot()
+    if snapshot is not None:
+        registry.restore_persistent_state(snapshot)
+
+    persistence_store = store
+    replicated_registry = registry
+
+    with recovery_lock:
+        recovery_state.update({
+            "enabled": True,
+            "db_path": str(db_path),
+            "restored_at": time.time(),
+            "restored_local": len(snapshot["local_workers"]) if snapshot else 0,
+            "restored_remote": len(snapshot["remote_workers"]) if snapshot else 0,
+            "restored_tombstones": len(snapshot["tombstones"]) if snapshot else 0,
+            "reverified_workers": [],
+            "persistence_errors": 0,
+        })
+
+    print(
+        f"[RECOVERY] node={NODE_ID} db={db_path} "
+        f"local_pending={recovery_state['restored_local']} "
+        f"remote_unverified={recovery_state['restored_remote']} "
+        f"tombstones={recovery_state['restored_tombstones']}"
+    )
+    return snapshot
+
 # Versioned worker state used for distributed replication
 replicated_registry = VersionedWorkerRegistry(NODE_ID)
 
@@ -115,7 +163,7 @@ app = Flask(__name__)
 # ----------------------------------------------------------------------
 
 worker_registry = {}
-registry_lock = threading.Lock()
+registry_lock = threading.RLock()
 
 # Gossip received from other middleware nodes
 # Kept separate from the local worker registry
@@ -177,11 +225,31 @@ def register_worker():
         "hardware": data.get("hardware", {})
     }
 
+    was_pending = any(
+        pending["worker_id"] == worker["worker_id"]
+        for pending in replicated_registry.pending_local_recovery()
+    )
+
     with registry_lock:
+        previous = copy.deepcopy(worker_registry.get(worker["worker_id"]))
         worker_registry[worker["worker_id"]] = worker
 
-    # Sync local worker state into the versioned replicated registry
-    sync_local_replication()
+        try:
+            sync_local_replication()
+        except PersistenceError:
+            if previous is None:
+                worker_registry.pop(worker["worker_id"], None)
+            else:
+                worker_registry[worker["worker_id"]] = previous
+
+            return jsonify({
+                "error": "persistence unavailable"
+            }), 503
+
+    if was_pending:
+        with recovery_lock:
+            recovery_state["reverified_workers"].append(worker["worker_id"])
+        print(f"[RECOVERY] node={NODE_ID} worker={worker['worker_id']} re-verified")
 
     print(
         f"[REGISTER] worker={worker['worker_id']} "
@@ -258,6 +326,41 @@ def election_coordination():
         "fresh_remote_worker_count": replica["fresh_remote_count"],
         "eligible_nodes": state["eligible_nodes"]
     }), 200
+
+
+# ----------------------------------------------------------------------
+# Restart Recovery Status
+# ----------------------------------------------------------------------
+
+def recovery_summary():
+    status = replicated_registry.recovery_status()
+
+    with recovery_lock:
+        state = copy.deepcopy(recovery_state)
+
+    # A remote owner that never comes back should not block recovery
+    # forever. After remote_ttl, the unverified records are only stale data.
+    restored_at = state["restored_at"]
+    grace_expired = (
+        restored_at is not None
+        and time.time() - restored_at > replicated_registry.remote_ttl
+    )
+
+    state.update(status)
+    verified = (
+        not status["pending_local"]
+        and not status["unverified_remote"]
+    )
+
+    state["recovery_complete"] = verified
+    state["grace_expired"] = grace_expired
+    state["recovery_timed_out"] = grace_expired and not verified
+    return state
+
+
+@app.get("/recovery/status")
+def get_recovery_status():
+    return jsonify({"node_id": NODE_ID, **recovery_summary()})
 
 
 # ----------------------------------------------------------------------
@@ -569,7 +672,14 @@ def receive_gossip():
 
     # Apply versioned updates to the replicated registry.
     # Legacy messages without versions remain snapshot-only.
-    outcomes = replicated_registry.apply_remote_batch(workers)
+    try:
+        outcomes = replicated_registry.apply_remote_batch(workers)
+    except PersistenceError as exc:
+        with recovery_lock:
+            recovery_state["persistence_errors"] += 1
+        print(f"[RECOVERY] node={NODE_ID} persistence write failed: {exc}")
+        # 503 tells the sender to retry on its next gossip round
+        return jsonify({"error": "persistence unavailable"}), 503
 
     if outcomes:
         print(
@@ -787,7 +897,15 @@ def sync_local_replication():
 
         # Keep both operations serialized so an older
         # snapshot cannot overwrite a newer local update.
-        replicated_registry.sync_local_workers(workers)
+        try:
+            replicated_registry.sync_local_workers(workers)
+        except PersistenceError as exc:
+            # The registry rolled back its in-memory state. worker_registry
+            # still holds the change, so the next heartbeat retries the save.
+            with recovery_lock:
+                recovery_state["persistence_errors"] += 1
+            print(f"[RECOVERY] node={NODE_ID} persistence write failed: {exc}")
+            raise
 
 
 @app.get("/replication/workers")
@@ -1049,20 +1167,27 @@ def receive_heartbeat():
                 "worker_id": worker_id
             }), 404
 
+        previous = copy.deepcopy(worker_registry[worker_id])
+
         worker_registry[worker_id]["last_heartbeat"] = time.time()
         worker_registry[worker_id]["status"] = "healthy"
         worker_registry[worker_id]["active_requests"] = data.get("active_requests", 0)
         worker_registry[worker_id]["capacity"] = data.get("capacity")
         worker_registry[worker_id]["cpu_load_1m"] = data.get("cpu_load_1m")
 
-    # Sync local worker state into the versioned replicated registry
-    sync_local_replication()
+        try:
+            # Sync local worker state into the versioned replicated registry
+            sync_local_replication()
+        except PersistenceError:
+            worker_registry[worker_id] = previous
+            return jsonify({
+                "error": "persistence unavailable"
+            }), 503
 
     print(
         f"[HEARTBEAT] worker={worker_id} "
         f"load={data.get('active_requests', 0)}"
     )
-
 
     return jsonify({
         "message": "heartbeat received",
@@ -1332,6 +1457,18 @@ if __name__ == "__main__":
         help="Enable routing to eligible remote workers"
     )
 
+    parser.add_argument(
+        "--data-dir",
+        default="data",
+        help="Directory for this node's SQLite database"
+    )
+    
+    parser.add_argument(
+    "--no-persistence",
+        action="store_true",
+        help="Run with in-memory state only"
+    )
+
     args = parser.parse_args()
 
     ROUTING_POLICY = args.routing_policy
@@ -1339,8 +1476,16 @@ if __name__ == "__main__":
 
     NODE_ID = args.node_id or f"middleware-{args.port}"
 
-    # Initialize replication with the final middleware node ID.
-    replicated_registry = VersionedWorkerRegistry(NODE_ID)
+    if args.no_persistence:
+        replicated_registry = VersionedWorkerRegistry(NODE_ID)
+        print(f"[RECOVERY] node={NODE_ID} persistence disabled")
+    else:
+        db_path = Path(args.data_dir) / f"{NODE_ID}.db"
+        try:
+            recover_from_disk(db_path)
+        except (PersistenceError, ValueError) as exc:
+            # Refuse to start rather than silently losing state.
+            parser.error(f"cannot recover from {db_path}: {exc}")
 
     if args.peers_file:
         try:

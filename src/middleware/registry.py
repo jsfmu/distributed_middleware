@@ -820,3 +820,14 @@ class VersionedWorkerRegistry(ReplicatedWorkerRegistry):
                 self._pending_local_recovery[key]
                 for key in sorted(self._pending_local_recovery)
             ])
+
+    def recovery_status(self):
+        """Report restored records that are not yet verified."""
+        with self._lock:
+            return {
+                "pending_local": sorted(self._pending_local_recovery),
+                "unverified_remote": sorted(
+                    f"{owner}/{worker_id}"
+                    for owner, worker_id in self._unverified_remote_keys
+                ),
+            }
