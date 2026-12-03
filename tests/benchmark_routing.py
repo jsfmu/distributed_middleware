@@ -271,6 +271,8 @@ def main():
         if latencies else None
     )
 
+    p99_ms = round(percentile(latencies, 99), 2) if latencies else None
+
     throughput = (
         len(successful) / duration
         if duration > 0 else 0
