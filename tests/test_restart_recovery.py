@@ -1,4 +1,5 @@
 import sys
+import copy
 import tempfile
 import unittest
 from pathlib import Path
@@ -113,16 +114,30 @@ class TestMiddlewareRecovery(RestartHarness):
 
     def setUp(self):
         super().setUp()
-        self.saved = (middleware.NODE_ID, middleware.replicated_registry,
-                      dict(middleware.worker_registry))
+
+        self.saved = {
+            "node_id": middleware.NODE_ID,
+            "registry": middleware.replicated_registry,
+            "store": middleware.persistence_store,
+            "workers": copy.deepcopy(middleware.worker_registry),
+            "recovery": copy.deepcopy(middleware.recovery_state),
+        }
+
         middleware.NODE_ID = NODE
         middleware.worker_registry.clear()
         self.client = middleware.app.test_client()
 
     def tearDown(self):
-        middleware.NODE_ID, middleware.replicated_registry, wr = self.saved
+        middleware.NODE_ID = self.saved["node_id"]
+        middleware.replicated_registry = self.saved["registry"]
+        middleware.persistence_store = self.saved["store"]
+
         middleware.worker_registry.clear()
-        middleware.worker_registry.update(wr)
+        middleware.worker_registry.update(self.saved["workers"])
+
+        with middleware.recovery_lock:
+            middleware.recovery_state.clear()
+            middleware.recovery_state.update(self.saved["recovery"])
 
     def register(self):
         return self.client.post("/register", json={

@@ -2,6 +2,9 @@
 # Phase 11 Scenario 4: middleware restart, rejoin and cluster recovery.
 source "$(dirname "$0")/common.sh"
 
+DATA_DIR="$(mktemp -d)"
+export DATA_DIR
+
 WORKERS="${WORKERS:-3}"
 FAILURES=0
 
@@ -44,6 +47,12 @@ all_nodes_see() {
 recovery_done() {
     [ "$(json_get "http://$HOST:$(middleware_port 2)/recovery/status" 'd["recovery_complete"]')" = "True" ]
 }
+
+middleware_2_down() {
+    ! curl -s --max-time 1 -o /dev/null \
+        "http://$HOST:$(middleware_port 2)/health" 2>/dev/null
+}
+
 local_version_on_2() {   # local_version_on_2 WORKER_ID
     json_get "http://$HOST:$(middleware_port 2)/replication/workers" \
         "next((w['version'] for w in d['local_workers'] if w['worker_id']=='$1'), 0)"
@@ -52,12 +61,13 @@ leader_on() {
     json_get "http://$HOST:$(middleware_port "$1")/election/status" 'd.get("leader_id") or ""'
 }
 
-cleanup() { bash "$ROOT/scripts/stop_all.sh" > /dev/null 2>&1; }
+cleanup() {
+    bash "$ROOT/scripts/stop_all.sh" > /dev/null 2>&1
+    rm -rf -- "$DATA_DIR"
+}
 trap cleanup EXIT
 
 echo "=== Scenario 4: middleware rejoin and cluster recovery ($WORKERS workers)"
-cleanup
-rm -f "$DATA_DIR"/middleware-*.db*
 
 # 1-3. Start 3 nodes, spread workers across them, let state replicate
 bash "$ROOT/scripts/start_middleware_nodes.sh" 3 > /dev/null || exit 1
@@ -74,6 +84,12 @@ check "worker-2 is owned by middleware-2 (version $VERSION_BEFORE)" greater "${V
 # 4. Crash middleware-2. Keep the outage short (2s) so workers come back to it
 #    instead of failing over permanently.
 stop_process middleware-2 KILL > /dev/null
+
+if ! wait_until 10 middleware_2_down; then
+    echo "FAIL: middleware-2 is still running" >&2
+    exit 1
+fi
+
 sleep 2
 check "inference continues while middleware-2 is down" not_empty "$(infer_worker_id "$(middleware_port 1)")"
 
