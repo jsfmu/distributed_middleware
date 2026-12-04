@@ -368,18 +368,18 @@ The CSV verifier checks internal consistency and nonnegative event timings; it d
 
 Results from macOS with Python 3.9. Unit tests run as `python3 -m unittest <module>`; the Bash scripts each start and stop their own local cluster, so run only one at a time.
 
-| ID   | Requirement              | How to run                                         | Expected result                                                                                 | Actual                 |
-| ---- | ------------------------ | -------------------------------------------------- | ----------------------------------------------------------------------------------------------- | ---------------------- |
-| TC1  | Resource discovery       | `tests.test_registry`                              | Registered workers appear in the registry with status, load, and heartbeat time                | PASS (12 tests)        |
-| TC2  | Multi-node discovery     | `EXPECT_GOSSIP=1 bash scripts/test_multi_node.sh all` | Independent nodes, a joining node, a crashed node, and peer recovery all behave correctly    | PASS (24 checks)       |
-| TC3  | Resource allocation      | `tests.test_routing`                               | Each policy selects the expected worker; unavailable workers are skipped                       | PASS (16 tests)        |
-| TC4  | Gossip                   | `tests.test_gossip_replication`                    | A peer learns workers registered on another node                                               | PASS (5 tests)         |
-| TC5  | Version conflict         | `tests.test_replication`                           | Higher version wins; a stale version (v6 after v8) and duplicates are rejected                 | PASS (28 tests)        |
-| TC6  | Leader election          | `bash scripts/test_leader_election.sh`             | A leader is elected; after it is killed a replacement is elected and inference continues       | PASS (see note)        |
-| TC7  | Persistence              | `tests.test_persistence`                           | Records, versions, and tombstones survive closing and reopening SQLite                         | PASS (18 tests)        |
-| TC8  | Middleware restart recovery | `bash scripts/test_restart_recovery.sh`         | State restored, versions not reset, workers re-verified, cluster converges, inference works    | PASS (13 checks, 3/3 runs) |
-| TC9  | Recovery without a leader | `tests.test_recovery_without_leader`              | Local recovery completes with no advisory leader                                               | PASS (1 test)          |
-| All  | Full regression suite    | `python3 -m unittest discover -s tests -p 'test_*.py'` | All unit and regression tests pass                                                          | PASS (209 tests)       |
+| ID  | Requirement                 | How to run                                             | Expected result                                                                             | Actual                     |
+| --- | --------------------------- | ------------------------------------------------------ | ------------------------------------------------------------------------------------------- | -------------------------- |
+| TC1 | Resource discovery          | `tests.test_registry`                                  | Registered workers appear in the registry with status, load, and heartbeat time             | PASS (12 tests)            |
+| TC2 | Multi-node discovery        | `EXPECT_GOSSIP=1 bash scripts/test_multi_node.sh all`  | Independent nodes, a joining node, a crashed node, and peer recovery all behave correctly   | PASS (24 checks)           |
+| TC3 | Resource allocation         | `tests.test_routing`                                   | Each policy selects the expected worker; unavailable workers are skipped                    | PASS (16 tests)            |
+| TC4 | Gossip                      | `tests.test_gossip_replication`                        | A peer learns workers registered on another node                                            | PASS (5 tests)             |
+| TC5 | Version conflict            | `tests.test_replication`                               | Higher version wins; a stale version (v6 after v8) and duplicates are rejected              | PASS (28 tests)            |
+| TC6 | Leader election             | `bash scripts/test_leader_election.sh`                 | A leader is elected; after it is killed a replacement is elected and inference continues    | PASS (see note)            |
+| TC7 | Persistence                 | `tests.test_persistence`                               | Records, versions, and tombstones survive closing and reopening SQLite                      | PASS (18 tests)            |
+| TC8 | Middleware restart recovery | `bash scripts/test_restart_recovery.sh`                | State restored, versions not reset, workers re-verified, cluster converges, inference works | PASS (13 checks, 3/3 runs) |
+| TC9 | Recovery without a leader   | `tests.test_recovery_without_leader`                   | Local recovery completes with no advisory leader                                            | PASS (1 test)              |
+| All | Full regression suite       | `python3 -m unittest discover -s tests -p 'test_*.py'` | All unit and regression tests pass                                                          | PASS (209 tests)           |
 
 **Note on TC6:** the check that the killed leader is already marked `unavailable` runs immediately after the new leader is seen, with no retry. It failed once in three runs because of this timing; the election itself succeeded every time.
 
@@ -419,56 +419,109 @@ python tests/benchmark_routing.py --policy adaptive --model llama \
 
 If you change `--policy`, restart the middleware with that same routing policy; the benchmark validates `/health` before proceeding. The script saves per-request CSVs and a trial summary to `results/routing/`. The original heterogeneous measurements used individually configured worker delays/capacities and should not be expected from the unmodified quick-start workers.
 
-### 9.1b Scalability with workers and clients
+### 9.1b Scalability with workers and clients (five-trial evaluation)
 
-A single middleware node was run with **3, 6, and 12 identical simulated workers** (0.5 s inference delay) and **1, 6, 12, and 24 concurrent clients**, for each of `round_robin`, `least_loaded`, and `capacity_aware`. Each run sent **120 requests**; there was **one trial per configuration** (36 runs, 4,320 requests, **0 failures**). Persistence was disabled to isolate routing.
+A single middleware node was run with **3, 6, and 12 homogeneous simulated workers** (0.5 s inference delay) and **1, 6, 12, and 24 concurrent clients**, for each of `round_robin`, `least_loaded`, and `capacity_aware`. Each configuration used **5 trials with 300 measured requests per trial**. Persistence was disabled to isolate routing from durable registry updates.
 
-Six-worker results (the full table for every worker count is in `docs/benchmark-results/routing/summary.csv`):
+The updated benchmark runner supports configurable worker counts, client concurrency, routing policies, trials, requests, and warm-up requests. It verifies worker readiness, runs warm-up requests separately from measured requests, validates per-request CSVs, handles cleanup, and stores runs in separate timestamped directories. The plotting script includes trial-level variability, throughput, latency, failure rates, and worker load distribution. The underlying inference request-generation logic remains unchanged.
 
-| Policy           | Workers | Clients | Throughput (req/s) | P95 (ms) | P99 (ms) |
-| ---------------- | ------: | ------: | -----------------: | -------: | -------: |
-| `round_robin`    |       6 |       1 |               1.96 |      514 |      514 |
-| `round_robin`    |       6 |       6 |              11.65 |      523 |      527 |
-| `round_robin`    |       6 |      12 |              23.18 |      525 |      529 |
-| `round_robin`    |       6 |      24 |              45.77 |      535 |      541 |
-| `least_loaded`   |       6 |       1 |               1.96 |      513 |      514 |
-| `least_loaded`   |       6 |       6 |              11.51 |      527 |      529 |
-| `least_loaded`   |       6 |      12 |              23.12 |      526 |      529 |
-| `least_loaded`   |       6 |      24 |              45.57 |      538 |      543 |
-| `capacity_aware` |       6 |       1 |               1.96 |      514 |      515 |
-| `capacity_aware` |       6 |       6 |              11.65 |      519 |      522 |
-| `capacity_aware` |       6 |      12 |              22.90 |      531 |      534 |
-| `capacity_aware` |       6 |      24 |              45.76 |      539 |      540 |
+| Experiment parameter        | Configuration                             |
+| --------------------------- | ----------------------------------------- |
+| Middleware nodes            | 1                                         |
+| Worker counts               | 3, 6, 12                                  |
+| Concurrent clients          | 1, 6, 12, 24                              |
+| Policies                    | Round Robin, Least Loaded, Capacity Aware |
+| Trials per configuration    | 5                                         |
+| Measured requests per trial | 300                                       |
+| Unique configurations       | 36                                        |
+| Completed trials            | 180                                       |
+| Successful requests         | **54,000/54,000**                         |
+| Failed requests             | **0**                                     |
+
+Six-worker results (arithmetic means of five trial-level metrics, including trial-level P95 and P99 rather than pooled percentiles):
+
+| Policy           | Workers | Clients | Throughput (req/s) | Mean latency (ms) | P95 (ms) | P99 (ms) |
+| ---------------- | ------: | ------: | -----------------: | ----------------: | -------: | -------: |
+| `round_robin`    |       6 |       1 |               1.96 |            510.40 |   528.16 |   536.34 |
+| `round_robin`    |       6 |       6 |              11.76 |            509.97 |   523.75 |   529.38 |
+| `round_robin`    |       6 |      12 |              23.38 |            511.34 |   525.39 |   530.98 |
+| `round_robin`    |       6 |      24 |              44.64 |            515.76 |   532.52 |   536.94 |
+| `least_loaded`   |       6 |       1 |               1.96 |            509.64 |   528.25 |   533.54 |
+| `least_loaded`   |       6 |       6 |              11.74 |            509.89 |   524.36 |   530.07 |
+| `least_loaded`   |       6 |      12 |              23.30 |            512.44 |   524.27 |   531.19 |
+| `least_loaded`   |       6 |      24 |              44.69 |            514.80 |   532.24 |   535.61 |
+| `capacity_aware` |       6 |       1 |               1.96 |            509.31 |   527.84 |   531.23 |
+| `capacity_aware` |       6 |       6 |              11.75 |            509.71 |   526.00 |   530.39 |
+| `capacity_aware` |       6 |      12 |              23.33 |            511.62 |   523.85 |   531.42 |
+| `capacity_aware` |       6 |      24 |              44.72 |            515.47 |   532.76 |   535.69 |
 
 Throughput at 12 clients by worker count:
 
 | Policy           | 3 workers | 6 workers | 12 workers |
 | ---------------- | --------: | --------: | ---------: |
-| `round_robin`    |     23.03 |     23.18 |      23.10 |
-| `least_loaded`   |     23.15 |     23.12 |      23.21 |
-| `capacity_aware` |     22.91 |     22.90 |      23.09 |
-
-![Throughput vs workers](docs/figures/routing_throughput_vs_workers.png)
-
-![P95 and P99 latency vs clients](docs/figures/routing_latency_vs_clients.png)
-
-![Requests per worker](docs/figures/routing_load_distribution.png)
+| `round_robin`    |     23.32 |     23.38 |      23.32 |
+| `least_loaded`   |     23.28 |     23.30 |      23.33 |
+| `capacity_aware` |     23.27 |     23.33 |      23.32 |
 
 **Findings**
 
-- **Throughput scaled linearly with clients** (1.96 → about 45.7 req/s from 1 to 24 clients), while P99 latency rose only from about 514 ms to about 540 ms. Middleware routing overhead stayed small at this load.
-- **Throughput did not change with worker count.** Simulated workers serve requests concurrently (inference is a sleep) and `--capacity` is advisory, not enforced, so even 3 workers were never saturated. This experiment therefore measures middleware overhead, not worker-side scaling.
-- **`round_robin` and `capacity_aware` spread requests evenly** across all workers (for example, exactly 20 requests per worker with 6 workers).
-- **`least_loaded` concentrated requests on 2–3 workers.** With 3 or 6 workers only `worker-1` and `worker-2` received requests; with 12 workers only `worker-1`, `worker-10`, and `worker-11` did. Ties are broken by `worker_id` string order (`worker-1 < worker-10 < worker-11 < worker-2`), and with identical workers the loads almost always tie. Latency did not suffer here only because workers had no capacity limit; with real capacity-limited workers this would overload the first workers. Breaking ties randomly among the least-loaded workers would fix this.
+- **Throughput increased with client concurrency:** approximately 1.96 to 44.7 requests/s from 1 to 24 clients (about 22.8x). Mean request latency remained near 510–516 ms in the six-worker configurations; average trial P99 remained approximately 529–537 ms.
+- **Increasing worker count did not materially improve throughput at fixed client concurrency.** At 12 clients, all reported means were between 23.27 and 23.38 requests/s. Simulated workers can overlap sleep-based inference, and advertised capacity is not an enforced concurrency limit. Worker saturation was not observed in this tested workload; these results do not establish real inference-server scalability.
+- **`round_robin` and `capacity_aware` distributed requests evenly** in the homogeneous configurations (e.g., 50 requests per worker per 300-request trial with six workers).
+- **`least_loaded` produced uneven request distribution.** With six workers and 12 clients, worker-1 served 53.73% of requests while worker-6 served none across the five trials. With 12 workers and 12 clients, worker-1, worker-10, and worker-11 served 47.47%, 48.60%, and 3.93%, respectively. Deterministic worker-ID tie-breaking and periodically reported load can favor certain workers. Randomized tie-breaking and fresher load estimates are potential improvements, not evaluated fixes.
+- **All 54,000 measured requests succeeded.** This is a failure-free workload benchmark, not evidence of uninterrupted availability under arbitrary failures.
 
-These are single-trial results on local loopback with simulated inference.
+Data: [three-policy five-trial summary](docs/benchmark-results/routing/summary_3policies_5trials_300requests.csv). Figures: [three-policy scalability plots](docs/figures/scalability_3policies/).
 
-To reproduce (about 15 minutes; starts and stops its own clusters):
+### 9.1c Five-policy comparison with three homogeneous workers
 
-```bash
-bash scripts/benchmark_scaling.sh
-python3 scripts/plot_performance_results.py
-```
+To compare all five routing strategies under the same conditions, `power_of_two` and `adaptive` were additionally evaluated at **3 workers** and **1, 6, 12, and 24 concurrent clients**, with **5 trials and 300 measured requests per trial**. These two policies contributed **40 new trials and 12,000 successful requests**, with zero failures. The three-worker subset of Section 9.1b contributes another 60 trials.
+
+| Evaluation                                                        | Policies | Workers      | Clients          |  Trials | Measured requests | Failures |
+| ----------------------------------------------------------------- | -------: | ------------ | ---------------- | ------: | ----------------: | -------: |
+| Three-policy scalability                                          |        3 | 3, 6, 12     | 1, 6, 12, 24     |     180 |            54,000 |        0 |
+| Additional two-policy runs                                        |        2 | 3            | 1, 6, 12, 24     |      40 |            12,000 |        0 |
+| Five-policy comparison (includes 60 reused trials)                |        5 | 3            | 1, 6, 12, 24     |     100 |            30,000 |        0 |
+| **Unique total (excluding the earlier heterogeneous experiment)** |    **5** | **3, 6, 12** | **1, 6, 12, 24** | **220** |        **66,000** |    **0** |
+
+Mean throughput (requests/s), averaged across five trials:
+
+| Routing policy   | 1 client | 6 clients | 12 clients | 24 clients |
+| ---------------- | -------: | --------: | ---------: | ---------: |
+| `round_robin`    |     1.96 |     11.76 |      23.32 |      44.68 |
+| `least_loaded`   |     1.96 |     11.75 |      23.28 |      44.61 |
+| `capacity_aware` |     1.96 |     11.74 |      23.27 |      44.74 |
+| `power_of_two`   |     1.96 |     11.70 |      23.20 |      44.65 |
+| `adaptive`       |     1.96 |     11.69 |      23.27 |      44.43 |
+
+Worker request distribution at 3 workers and 12 concurrent clients (1,500 measured requests per policy):
+
+| Routing policy   | Worker 1 | Worker 2 | Worker 3 |
+| ---------------- | -------: | -------: | -------: |
+| `round_robin`    |   33.33% |   33.33% |   33.33% |
+| `least_loaded`   |   59.00% |   33.00% |    8.00% |
+| `capacity_aware` |   33.33% |   33.33% |   33.33% |
+| `power_of_two`   |   35.73% |   32.00% |   32.27% |
+| `adaptive`       |   37.40% |   36.60% |   26.00% |
+
+Adaptive policy selections (1,500 measured requests per concurrency level):
+
+| Concurrent clients | Round Robin | Least Loaded |
+| -----------------: | ----------: | -----------: |
+|                  1 |     100.00% |        0.00% |
+|                  6 |      17.33% |       82.67% |
+|                 12 |      23.47% |       76.53% |
+|                 24 |      28.93% |       71.07% |
+
+**Findings**
+
+- All five policies achieved comparable throughput under the homogeneous workload. At 24 clients, mean throughput ranged from 44.43 to 44.74 requests/s.
+- Round Robin and Capacity Aware achieved even request counts. Power of Two achieved approximately even distribution through randomized sampling. Adaptive improved distribution relative to Least Loaded at 12 clients, although it was less even than Round Robin.
+- Adaptive selected Round Robin for every single-client request and predominantly selected Least Loaded at higher concurrency. These observations demonstrate workload-dependent policy selection, not a throughput improvement over fixed policies.
+- The earlier heterogeneous experiment (Section 9.1) remains a separate evaluation showing the potential benefit of capacity normalization when workers differ in speed and capacity.
+- Power of Two and Adaptive were not evaluated at 6 or 12 workers in this expanded experiment. The five-policy results therefore support a fixed-three-worker comparison, not a five-policy worker-count scaling claim. All routing scalability requests used one middleware endpoint; middleware-node scalability remains unmeasured.
+
+Data: [five-policy three-worker summary](docs/benchmark-results/routing/summary_5policies_3workers_5trials_300requests.csv). Figures: [five-policy comparison plots](docs/figures/routing_5policies_3workers/). Use client-concurrency, latency, failure-rate and load-distribution plots from this dataset; do not interpret a fixed-three-worker plot as a worker-scaling experiment.
 
 ### 9.2 Worker failure and failover
 
@@ -627,7 +680,7 @@ The final verification completed successfully:
 | Sequential/concurrent registry operations                | **3 trials per mode per operation** completed |
 | Local restart recovery without an active advisory leader | **1/1 unit test passed**                      |
 | Full Python regression suite                             | **209/209 tests passed**, 0 failures          |
-| Generated evaluation figures                             | **9 PNG charts**                              |
+| Generated fault-tolerance evaluation figures             | **9 PNG charts**                              |
 
 The leader-independent test simulates the absence of an elected advisory leader, restores a pending local worker from SQLite, re-registers it, and confirms recovery completion and routing-candidate eligibility. This demonstrates that the **local recovery path** does not require leader status, but is **not** a live three-node leader-crash or network-partition test.
 
@@ -635,28 +688,30 @@ The leader-independent test simulates the absence of an elected advisory leader,
 
 ### 9.13 Figures and published benchmark data
 
-The following twelve figures were generated from the published restart CSVs, existing benchmark aggregate summaries, and new local performance measurements. Gossip and leader charts use **aggregated historical measurements**, not reconstructed individual trials.
+The fault-tolerance figures, historical routing figures, and updated five-trial routing figure sets are listed below. Gossip and leader charts use **aggregated historical measurements**, not reconstructed individual trials.
 
-| Figure                                                                       | Description                                                      |
-| ---------------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| [Short-outage trials](docs/figures/short_outage_trials.png)                  | Restart, recovery, and convergence milestones across five trials |
-| [Short-outage timeline](docs/figures/short_outage_timeline.png)              | Mean cumulative milestones after restart                         |
-| [Extended-outage trials](docs/figures/long_outage_trials.png)                | Failover, restart, and remote-discovery durations                |
-| [Restart comparison](docs/figures/restart_comparison.png)                    | Short- and extended-outage restart means and sample SD           |
-| [Gossip convergence](docs/figures/gossip_convergence.png)                    | Mean and P95 registration, update, and tombstone convergence     |
-| [Leader-failure milestones](docs/figures/leader_failure_milestones.png)      | Observed advisory leader replacement and inference milestones    |
-| [SQLite startup comparison](docs/figures/persistence_startup_comparison.png) | Empty SQLite database versus in-memory startup                   |
-| [Worker-count recovery scaling](docs/figures/recovery_worker_scaling.png)    | Startup, batch re-registration, and candidate eligibility        |
-| [Concurrent registry updates](docs/figures/concurrent_registry_updates.png)  | Sequential/concurrent HTTP throughput                            |
-| [Throughput vs workers](docs/figures/routing_throughput_vs_workers.png)      | Routing throughput at 12 clients for 3, 6, and 12 workers        |
-| [Latency vs clients](docs/figures/routing_latency_vs_clients.png)            | P95 and P99 latency for 1–24 clients (6 workers)                 |
-| [Requests per worker](docs/figures/routing_load_distribution.png)            | Share of requests per worker for each policy (6 workers)         |
+| Figure                                                                          | Description                                                                   |
+| ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| [Short-outage trials](docs/figures/short_outage_trials.png)                     | Restart, recovery, and convergence milestones across five trials              |
+| [Short-outage timeline](docs/figures/short_outage_timeline.png)                 | Mean cumulative milestones after restart                                      |
+| [Extended-outage trials](docs/figures/long_outage_trials.png)                   | Failover, restart, and remote-discovery durations                             |
+| [Restart comparison](docs/figures/restart_comparison.png)                       | Short- and extended-outage restart means and sample SD                        |
+| [Gossip convergence](docs/figures/gossip_convergence.png)                       | Mean and P95 registration, update, and tombstone convergence                  |
+| [Leader-failure milestones](docs/figures/leader_failure_milestones.png)         | Observed advisory leader replacement and inference milestones                 |
+| [SQLite startup comparison](docs/figures/persistence_startup_comparison.png)    | Empty SQLite database versus in-memory startup                                |
+| [Worker-count recovery scaling](docs/figures/recovery_worker_scaling.png)       | Startup, batch re-registration, and candidate eligibility                     |
+| [Concurrent registry updates](docs/figures/concurrent_registry_updates.png)     | Sequential/concurrent HTTP throughput                                         |
+| [Earlier throughput vs workers](docs/figures/routing_throughput_vs_workers.png) | Historical one-trial routing sweep                                            |
+| [Earlier latency vs clients](docs/figures/routing_latency_vs_clients.png)       | Historical one-trial P95 and P99 latency                                      |
+| [Earlier requests per worker](docs/figures/routing_load_distribution.png)       | Historical one-trial worker distribution                                      |
+| [Three-policy scalability figures](docs/figures/scalability_3policies/)         | Five-trial worker/client scalability, latency, failures and load distribution |
+| [Five-policy routing figures](docs/figures/routing_5policies_3workers/)         | Five-trial fixed-three-worker comparison                                      |
 
 ![Mean short-outage recovery timeline](docs/figures/short_outage_timeline.png)
 
 ![Recovery scaling by number of persisted workers](docs/figures/recovery_worker_scaling.png)
 
-All curated CSVs are stored under `docs/benchmark-results/`. Raw trial output and logs remain in the Git-ignored `results/` directory. The original worker-failure, leader-failure, gossip-convergence, and SQLite microbenchmark tables above come from earlier runs; see their corresponding curated CSVs where included in the repository.
+All curated CSVs are stored under `docs/benchmark-results/`. Raw fault-tolerance output and logs remain in the Git-ignored `results/` directory. The updated routing sweep stores raw per-request CSVs and trial summaries in timestamped, Git-ignored directories under `docs/benchmark-results/routing/`; curated top-level `summary_*.csv` files are retained for publication. The earlier `summary.csv` is preserved separately. The original worker-failure, leader-failure, gossip-convergence, and SQLite microbenchmark tables above come from earlier runs; see their corresponding curated CSVs where included in the repository.
 
 ### 9.14 Reproduce the benchmarks and charts
 
@@ -682,9 +737,63 @@ python scripts/benchmark_persistence_overhead.py --trials 5 --operations 50 --wo
 python -m pip install matplotlib
 python scripts/plot_fault_tolerance_results.py
 
-# Routing scalability sweep (starts/stops its own clusters, ~15 min) and its charts
+```
+
+**Updated routing benchmark reproduction** (run separately from the other cluster tests):
+
+```bash
+# Full three-policy scalability sweep (approximately 3 hours in the measured run)
+PYTHON=python \
+WORKER_COUNTS="3 6 12" \
+CLIENT_COUNTS="1 6 12 24" \
+POLICIES="round_robin least_loaded capacity_aware" \
+TRIALS=5 REQUESTS=300 WARMUP_REQUESTS=12 \
 bash scripts/benchmark_scaling.sh
-python scripts/plot_performance_results.py
+
+# Additional two policies, restricted to three workers (approximately 39 minutes)
+PYTHON=python \
+WORKER_COUNTS="3" \
+CLIENT_COUNTS="1 6 12 24" \
+POLICIES="power_of_two adaptive" \
+TRIALS=5 REQUESTS=300 WARMUP_REQUESTS=12 \
+bash scripts/benchmark_scaling.sh
+```
+
+Warm-up requests are not included in the measured totals; use the same warm-up setting in both runs. The commands specify 12 warm-up requests for reproduction. Runtime is dominated by single-client configurations and varies by machine.
+
+**Curate and plot the routing data.** Each benchmark run generates a unique timestamped output directory under `docs/benchmark-results/routing/`. Replace `FIRST_FOLDER` and `SECOND_FOLDER` with the directory names reported at the end of your respective benchmark runs.
+
+```bash
+DIR="docs/benchmark-results/routing"
+FIRST="$DIR/FIRST_FOLDER/summary.csv"
+SECOND="$DIR/SECOND_FOLDER/summary.csv"
+
+cp "$FIRST" "$DIR/summary_3policies_5trials_300requests.csv"
+
+{
+    awk -F, 'NR==1 || $2 ~ /^w3_c/' "$FIRST"
+    awk -F, 'NR>1 && $2 ~ /^w3_c/' "$SECOND"
+} > "$DIR/summary_5policies_3workers_5trials_300requests.csv"
+
+# Expected: 181 and 101 lines (including headers)
+wc -l "$DIR/summary_3policies_5trials_300requests.csv" \
+      "$DIR/summary_5policies_3workers_5trials_300requests.csv"
+```
+
+Configure the plotting script's policy list to match each dataset (three policies for the full scalability dataset, all five for the three-worker comparison).
+
+```bash
+# With the original three policies in the plot configuration
+python scripts/plot_performance_results.py \
+    --input "$DIR/summary_3policies_5trials_300requests.csv" \
+    --output-dir docs/figures/scalability_3policies \
+    --fixed-workers 6 --fixed-clients 12
+
+# With all five policies in the plot configuration
+python scripts/plot_performance_results.py \
+    --input "$DIR/summary_5policies_3workers_5trials_300requests.csv" \
+    --output-dir docs/figures/routing_5policies_3workers \
+    --fixed-workers 3 --fixed-clients 12
 ```
 
 Existing multi-node fault-tolerance benchmarks:
@@ -704,7 +813,7 @@ PYTHON=python bash scripts/test_restart_recovery.sh
 PYTHON=python bash scripts/test_long_outage_recovery.sh
 ```
 
-The new benchmark produces `results/fault_tolerance/startup_comparison.csv`, `recovery_worker_scaling.csv`, and `concurrent_updates.csv`, plus temporary middleware logs. These CSVs were copied to `docs/benchmark-results/` for publication. The restart tests append their raw trial rows to `results/restart_recovery.csv` and `results/long_outage_recovery.csv`. The routing comparison uses `results/routing/`.
+The new benchmark produces `results/fault_tolerance/startup_comparison.csv`, `recovery_worker_scaling.csv`, and `concurrent_updates.csv`, plus temporary middleware logs. These CSVs were copied to `docs/benchmark-results/` for publication. The restart tests append their raw trial rows to `results/restart_recovery.csv` and `results/long_outage_recovery.csv`. The earlier heterogeneous routing comparison uses `results/routing/`; the updated routing sweeps use timestamped folders under `docs/benchmark-results/routing/`.
 
 **Benchmark interpretation:** These are local Flask simulations using simulated AI workloads and loopback networking. Some tests use `time.perf_counter()` for elapsed durations while the shell-based restart tests use wall-clock observations; no distributed clock synchronization is claimed. Results vary with host performance, process scheduling, polling intervals, worker heartbeat settings, and gossip randomness. Sample sizes are small (three or five trials), and no uninterrupted-service guarantee under arbitrary failures is implied.
 
@@ -746,8 +855,8 @@ distributed_middleware/
 │   └── ...                      # Other unit and regression tests
 └── docs/
     ├── DEMO.md                  # Step-by-step live demo
-    ├── benchmark-results/       # Curated benchmark CSVs (routing/ = scalability sweep)
-    └── figures/                 # Twelve benchmark PNG figures
+    ├── benchmark-results/       # Curated benchmark CSVs (routing/ includes five-trial summaries)
+    └── figures/                 # Fault-tolerance and routing benchmark figures
 ```
 
 The repository also includes other benchmark and test scripts. The `run/`, `logs/`, `results/`, and local `data/` database directories are generated during execution and are not committed. The three new benchmark CSVs and selected original trial CSVs are published in `docs/benchmark-results/`.
@@ -778,6 +887,7 @@ The division above describes the principal areas of responsibility. Shared integ
 - Recovery with an unavailable leader was tested with simulated advisory-leader state; a live multi-node leader-outage recovery experiment and full partition tests were not performed.
 - The new scaling and concurrency measurements were limited to 1–5 persisted workers and 10 HTTP operation targets; routing eligibility does not itself prove worker inference reachability.
 - Full log-to-CSV timestamp audits and time-series measurements of temporary inconsistent middleware registry views remain outside the current test coverage.
+- The routing scalability sweep measures a single middleware endpoint and homogeneous sleep-based inference, with advisory rather than enforced worker capacity. All five policies were compared only at three workers; six- and twelve-worker scaling was evaluated for three policies.
 - The Bash process scripts can encounter PID differences on Windows/Git Bash; verify process ownership when cleaning up a cluster.
 
 ## 13. Troubleshooting
