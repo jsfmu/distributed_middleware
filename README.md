@@ -45,6 +45,55 @@ Remote worker routing is **opt-in**: start middleware with `--distributed-routin
 
 **Typical request path:** client -> any healthy middleware -> select a compatible eligible local/remote worker -> simulated inference -> response. An advisory leader provides coordination diagnostics, but inference forwarding does not depend on a single leader.
 
+### Component diagram
+
+```mermaid
+flowchart LR
+    C[Client] -->|POST /infer| M1
+
+    subgraph Cluster[Middleware cluster]
+        M1[middleware-1<br/>:8000] <-->|gossip| M2[middleware-2<br/>:8001]
+        M2 <-->|gossip| M3[middleware-3<br/>:8002]
+        M1 <-->|gossip| M3
+    end
+
+    subgraph Node[Inside each middleware node]
+        direction TB
+        REG[Versioned registry<br/>registry.py, replication.py] --- DB[(SQLite<br/>persistence.py)]
+        REG --- RT[Routing policies<br/>routing.py]
+        REG --- GS[Gossip<br/>gossip.py, peers.py]
+        FD[Failure detector<br/>failure_detector.py] --- REG
+        EL[Advisory election<br/>election.py]
+    end
+
+    W1[worker-1<br/>:9101] -->|register + heartbeat| M1
+    W2[worker-2<br/>:9102] -->|register + heartbeat| M2
+    W3[worker-3<br/>:9103] -->|register + heartbeat| M3
+```
+
+### Restart-recovery sequence
+
+```mermaid
+sequenceDiagram
+    participant DB as SQLite (middleware-2.db)
+    participant M2 as middleware-2
+    participant W as worker-2
+    participant P as Peers (middleware-1, middleware-3)
+
+    Note over M2: Process crashes, then restarts
+    M2->>DB: Load snapshot (before peers, election, gossip start)
+    DB-->>M2: Local workers, remote workers, tombstones, versions
+    Note over M2: Local workers = pending (not routable)<br/>Remote workers = unverified (not routable)
+    W->>M2: POST /heartbeat
+    M2-->>W: 404 (not registered yet)
+    W->>M2: POST /register
+    M2->>DB: Save record (version continues, never resets)
+    Note over M2: worker-2 re-verified and routable again
+    P->>M2: POST /gossip (higher version wins, tombstones kept)
+    Note over M2: Remote records re-verified
+    Note over M2: GET /recovery/status → recovery_complete = true
+```
+
 ## 2. Implemented Features
 
 | Component                                | Function                                                                                                                                        |
@@ -315,6 +364,25 @@ python -m unittest discover -s tests -p 'test_recovery_without_leader.py' -v
 
 The CSV verifier checks internal consistency and nonnegative event timings; it does not compare every row against archived runtime logs. The leader-independent test simulates unavailable advisory leadership and does not substitute for a multi-node partition test.
 
+### Formal test cases
+
+Results from macOS with Python 3.9. Unit tests run as `python3 -m unittest <module>`; the Bash scripts each start and stop their own local cluster, so run only one at a time.
+
+| ID   | Requirement              | How to run                                         | Expected result                                                                                 | Actual                 |
+| ---- | ------------------------ | -------------------------------------------------- | ----------------------------------------------------------------------------------------------- | ---------------------- |
+| TC1  | Resource discovery       | `tests.test_registry`                              | Registered workers appear in the registry with status, load, and heartbeat time                | PASS (12 tests)        |
+| TC2  | Multi-node discovery     | `EXPECT_GOSSIP=1 bash scripts/test_multi_node.sh all` | Independent nodes, a joining node, a crashed node, and peer recovery all behave correctly    | PASS (24 checks)       |
+| TC3  | Resource allocation      | `tests.test_routing`                               | Each policy selects the expected worker; unavailable workers are skipped                       | PASS (16 tests)        |
+| TC4  | Gossip                   | `tests.test_gossip_replication`                    | A peer learns workers registered on another node                                               | PASS (5 tests)         |
+| TC5  | Version conflict         | `tests.test_replication`                           | Higher version wins; a stale version (v6 after v8) and duplicates are rejected                 | PASS (28 tests)        |
+| TC6  | Leader election          | `bash scripts/test_leader_election.sh`             | A leader is elected; after it is killed a replacement is elected and inference continues       | PASS (see note)        |
+| TC7  | Persistence              | `tests.test_persistence`                           | Records, versions, and tombstones survive closing and reopening SQLite                         | PASS (18 tests)        |
+| TC8  | Middleware restart recovery | `bash scripts/test_restart_recovery.sh`         | State restored, versions not reset, workers re-verified, cluster converges, inference works    | PASS (13 checks, 3/3 runs) |
+| TC9  | Recovery without a leader | `tests.test_recovery_without_leader`              | Local recovery completes with no advisory leader                                               | PASS (1 test)          |
+| All  | Full regression suite    | `python3 -m unittest discover -s tests -p 'test_*.py'` | All unit and regression tests pass                                                          | PASS (209 tests)       |
+
+**Note on TC6:** the check that the killed leader is already marked `unavailable` runs immediately after the new leader is seen, with no retry. It failed once in three runs because of this timing; the election itself succeeded every time.
+
 ### Manual verification scenarios
 
 1. **Successful request:** With a three-node cluster running, send `POST /infer` to middleware-1, verify a worker responds, and inspect `/routing/candidates?model=llama`.
@@ -350,6 +418,57 @@ python tests/benchmark_routing.py --policy adaptive --model llama \
 ```
 
 If you change `--policy`, restart the middleware with that same routing policy; the benchmark validates `/health` before proceeding. The script saves per-request CSVs and a trial summary to `results/routing/`. The original heterogeneous measurements used individually configured worker delays/capacities and should not be expected from the unmodified quick-start workers.
+
+### 9.1b Scalability with workers and clients
+
+A single middleware node was run with **3, 6, and 12 identical simulated workers** (0.5 s inference delay) and **1, 6, 12, and 24 concurrent clients**, for each of `round_robin`, `least_loaded`, and `capacity_aware`. Each run sent **120 requests**; there was **one trial per configuration** (36 runs, 4,320 requests, **0 failures**). Persistence was disabled to isolate routing.
+
+Six-worker results (the full table for every worker count is in `docs/benchmark-results/routing/summary.csv`):
+
+| Policy           | Workers | Clients | Throughput (req/s) | P95 (ms) | P99 (ms) |
+| ---------------- | ------: | ------: | -----------------: | -------: | -------: |
+| `round_robin`    |       6 |       1 |               1.96 |      514 |      514 |
+| `round_robin`    |       6 |       6 |              11.65 |      523 |      527 |
+| `round_robin`    |       6 |      12 |              23.18 |      525 |      529 |
+| `round_robin`    |       6 |      24 |              45.77 |      535 |      541 |
+| `least_loaded`   |       6 |       1 |               1.96 |      513 |      514 |
+| `least_loaded`   |       6 |       6 |              11.51 |      527 |      529 |
+| `least_loaded`   |       6 |      12 |              23.12 |      526 |      529 |
+| `least_loaded`   |       6 |      24 |              45.57 |      538 |      543 |
+| `capacity_aware` |       6 |       1 |               1.96 |      514 |      515 |
+| `capacity_aware` |       6 |       6 |              11.65 |      519 |      522 |
+| `capacity_aware` |       6 |      12 |              22.90 |      531 |      534 |
+| `capacity_aware` |       6 |      24 |              45.76 |      539 |      540 |
+
+Throughput at 12 clients by worker count:
+
+| Policy           | 3 workers | 6 workers | 12 workers |
+| ---------------- | --------: | --------: | ---------: |
+| `round_robin`    |     23.03 |     23.18 |      23.10 |
+| `least_loaded`   |     23.15 |     23.12 |      23.21 |
+| `capacity_aware` |     22.91 |     22.90 |      23.09 |
+
+![Throughput vs workers](docs/figures/routing_throughput_vs_workers.png)
+
+![P95 and P99 latency vs clients](docs/figures/routing_latency_vs_clients.png)
+
+![Requests per worker](docs/figures/routing_load_distribution.png)
+
+**Findings**
+
+- **Throughput scaled linearly with clients** (1.96 → about 45.7 req/s from 1 to 24 clients), while P99 latency rose only from about 514 ms to about 540 ms. Middleware routing overhead stayed small at this load.
+- **Throughput did not change with worker count.** Simulated workers serve requests concurrently (inference is a sleep) and `--capacity` is advisory, not enforced, so even 3 workers were never saturated. This experiment therefore measures middleware overhead, not worker-side scaling.
+- **`round_robin` and `capacity_aware` spread requests evenly** across all workers (for example, exactly 20 requests per worker with 6 workers).
+- **`least_loaded` concentrated requests on 2–3 workers.** With 3 or 6 workers only `worker-1` and `worker-2` received requests; with 12 workers only `worker-1`, `worker-10`, and `worker-11` did. Ties are broken by `worker_id` string order (`worker-1 < worker-10 < worker-11 < worker-2`), and with identical workers the loads almost always tie. Latency did not suffer here only because workers had no capacity limit; with real capacity-limited workers this would overload the first workers. Breaking ties randomly among the least-loaded workers would fix this.
+
+These are single-trial results on local loopback with simulated inference.
+
+To reproduce (about 15 minutes; starts and stops its own clusters):
+
+```bash
+bash scripts/benchmark_scaling.sh
+python3 scripts/plot_performance_results.py
+```
 
 ### 9.2 Worker failure and failover
 
@@ -516,7 +635,7 @@ The leader-independent test simulates the absence of an elected advisory leader,
 
 ### 9.13 Figures and published benchmark data
 
-The following nine figures were generated from the published restart CSVs, existing benchmark aggregate summaries, and new local performance measurements. Gossip and leader charts use **aggregated historical measurements**, not reconstructed individual trials.
+The following twelve figures were generated from the published restart CSVs, existing benchmark aggregate summaries, and new local performance measurements. Gossip and leader charts use **aggregated historical measurements**, not reconstructed individual trials.
 
 | Figure                                                                       | Description                                                      |
 | ---------------------------------------------------------------------------- | ---------------------------------------------------------------- |
@@ -529,6 +648,9 @@ The following nine figures were generated from the published restart CSVs, exist
 | [SQLite startup comparison](docs/figures/persistence_startup_comparison.png) | Empty SQLite database versus in-memory startup                   |
 | [Worker-count recovery scaling](docs/figures/recovery_worker_scaling.png)    | Startup, batch re-registration, and candidate eligibility        |
 | [Concurrent registry updates](docs/figures/concurrent_registry_updates.png)  | Sequential/concurrent HTTP throughput                            |
+| [Throughput vs workers](docs/figures/routing_throughput_vs_workers.png)      | Routing throughput at 12 clients for 3, 6, and 12 workers        |
+| [Latency vs clients](docs/figures/routing_latency_vs_clients.png)            | P95 and P99 latency for 1–24 clients (6 workers)                 |
+| [Requests per worker](docs/figures/routing_load_distribution.png)            | Share of requests per worker for each policy (6 workers)         |
 
 ![Mean short-outage recovery timeline](docs/figures/short_outage_timeline.png)
 
@@ -559,6 +681,10 @@ python scripts/benchmark_persistence_overhead.py --trials 5 --operations 50 --wo
 # Generate or refresh docs/figures/*.png (requires matplotlib)
 python -m pip install matplotlib
 python scripts/plot_fault_tolerance_results.py
+
+# Routing scalability sweep (starts/stops its own clusters, ~15 min) and its charts
+bash scripts/benchmark_scaling.sh
+python scripts/plot_performance_results.py
 ```
 
 Existing multi-node fault-tolerance benchmarks:
@@ -612,13 +738,16 @@ distributed_middleware/
 │   ├── test_long_outage_recovery.sh
 │   ├── benchmark_recovery_gaps.py
 │   ├── validate_fault_tolerance_results.py
-│   └── plot_fault_tolerance_results.py
+│   ├── plot_fault_tolerance_results.py
+│   ├── benchmark_scaling.sh         # Routing scalability sweep
+│   └── plot_performance_results.py  # Routing scalability figures
 ├── tests/
 │   ├── test_recovery_without_leader.py
 │   └── ...                      # Other unit and regression tests
 └── docs/
-    ├── benchmark-results/       # Curated benchmark CSVs
-    └── figures/                 # Nine benchmark PNG figures
+    ├── DEMO.md                  # Step-by-step live demo
+    ├── benchmark-results/       # Curated benchmark CSVs (routing/ = scalability sweep)
+    └── figures/                 # Twelve benchmark PNG figures
 ```
 
 The repository also includes other benchmark and test scripts. The `run/`, `logs/`, `results/`, and local `data/` database directories are generated during execution and are not committed. The three new benchmark CSVs and selected original trial CSVs are published in `docs/benchmark-results/`.

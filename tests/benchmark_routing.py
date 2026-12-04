@@ -1,4 +1,3 @@
-
 import argparse
 import csv
 import math
@@ -271,6 +270,8 @@ def main():
         if latencies else None
     )
 
+    p99_ms = round(percentile(latencies, 99), 2) if latencies else None
+
     throughput = (
         len(successful) / duration
         if duration > 0 else 0
@@ -291,6 +292,7 @@ def main():
         "throughput_rps": round(throughput, 2),
         "mean_latency_ms": mean_ms,
         "p95_latency_ms": p95_ms,
+        "p99_latency_ms": p99_ms,
         "worker_distribution": format_counts(worker_counts),
         "selected_policies": format_counts(policy_counts)
     }

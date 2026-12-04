@@ -1,0 +1,37 @@
+timestamp,scenario,policy,trial,requests,concurrency,successful,failed,duration_s,throughput_rps,mean_latency_ms,p95_latency_ms,p99_latency_ms,worker_distribution,selected_policies
+2026-12-03T23:14:07+00:00,w3_c1,round_robin,1,120,1,120,0,61.27,1.96,510.41,513.27,513.69,"worker-1=40, worker-2=40, worker-3=40",round_robin=120
+2026-12-03T23:15:14+00:00,w3_c1,least_loaded,1,120,1,120,0,61.24,1.96,510.17,512.99,513.46,"worker-1=62, worker-2=58",least_loaded=120
+2026-12-03T23:16:20+00:00,w3_c1,capacity_aware,1,120,1,120,0,61.28,1.96,510.5,513.44,513.87,"worker-1=40, worker-2=40, worker-3=40",capacity_aware=120
+2026-12-03T23:16:35+00:00,w3_c6,round_robin,1,120,6,120,0,10.43,11.51,521.32,526.89,527.99,"worker-1=40, worker-2=40, worker-3=40",round_robin=120
+2026-12-03T23:16:50+00:00,w3_c6,least_loaded,1,120,6,120,0,10.45,11.49,522.17,526.65,530.66,"worker-1=60, worker-2=60",least_loaded=120
+2026-12-03T23:17:06+00:00,w3_c6,capacity_aware,1,120,6,120,0,10.4,11.54,519.26,524.74,528.06,"worker-1=40, worker-2=40, worker-3=40",capacity_aware=120
+2026-12-03T23:17:16+00:00,w3_c12,round_robin,1,120,12,120,0,5.21,23.03,518.84,531.33,536.75,"worker-1=40, worker-2=40, worker-3=40",round_robin=120
+2026-12-03T23:17:26+00:00,w3_c12,least_loaded,1,120,12,120,0,5.18,23.15,516.15,527.99,533.32,"worker-1=72, worker-2=48",least_loaded=120
+2026-12-03T23:17:36+00:00,w3_c12,capacity_aware,1,120,12,120,0,5.24,22.91,522.36,535.18,537.32,"worker-1=40, worker-2=40, worker-3=40",capacity_aware=120
+2026-12-03T23:17:43+00:00,w3_c24,round_robin,1,120,24,120,0,2.63,45.55,525.08,537.91,544.13,"worker-1=40, worker-2=40, worker-3=40",round_robin=120
+2026-12-03T23:17:51+00:00,w3_c24,least_loaded,1,120,24,120,0,2.65,45.33,523.81,540.38,543.74,"worker-1=48, worker-2=72",least_loaded=120
+2026-12-03T23:17:58+00:00,w3_c24,capacity_aware,1,120,24,120,0,2.63,45.64,522.74,536.45,540.27,"worker-1=40, worker-2=40, worker-3=40",capacity_aware=120
+2026-12-03T23:19:04+00:00,w6_c1,round_robin,1,120,1,120,0,61.32,1.96,510.87,513.51,514.07,"worker-1=20, worker-2=20, worker-3=20, worker-4=20, worker-5=20, worker-6=20",round_robin=120
+2026-12-03T23:20:11+00:00,w6_c1,least_loaded,1,120,1,120,0,61.25,1.96,510.32,513.16,513.72,"worker-1=61, worker-2=59",least_loaded=120
+2026-12-03T23:21:17+00:00,w6_c1,capacity_aware,1,120,1,120,0,61.31,1.96,510.79,513.74,514.74,"worker-1=20, worker-2=20, worker-3=20, worker-4=20, worker-5=20, worker-6=20",capacity_aware=120
+2026-12-03T23:21:32+00:00,w6_c6,round_robin,1,120,6,120,0,10.3,11.65,514.46,523.03,527.29,"worker-1=20, worker-2=20, worker-3=20, worker-4=20, worker-5=20, worker-6=20",round_robin=120
+2026-12-03T23:21:48+00:00,w6_c6,least_loaded,1,120,6,120,0,10.43,11.51,521.05,526.51,528.97,"worker-1=54, worker-2=66",least_loaded=120
+2026-12-03T23:22:03+00:00,w6_c6,capacity_aware,1,120,6,120,0,10.3,11.65,513.92,519.39,522.03,"worker-1=20, worker-2=20, worker-3=20, worker-4=20, worker-5=20, worker-6=20",capacity_aware=120
+2026-12-03T23:22:13+00:00,w6_c12,round_robin,1,120,12,120,0,5.18,23.18,517.01,525.0,529.16,"worker-1=20, worker-2=20, worker-3=20, worker-4=20, worker-5=20, worker-6=20",round_robin=120
+2026-12-03T23:22:23+00:00,w6_c12,least_loaded,1,120,12,120,0,5.19,23.12,517.96,525.76,529.48,"worker-1=61, worker-2=59",least_loaded=120
+2026-12-03T23:22:34+00:00,w6_c12,capacity_aware,1,120,12,120,0,5.24,22.9,523.38,531.08,533.59,"worker-1=20, worker-2=20, worker-3=20, worker-4=20, worker-5=20, worker-6=20",capacity_aware=120
+2026-12-03T23:22:41+00:00,w6_c24,round_robin,1,120,24,120,0,2.62,45.77,520.33,534.92,540.68,"worker-1=20, worker-2=20, worker-3=20, worker-4=20, worker-5=20, worker-6=20",round_robin=120
+2026-12-03T23:22:49+00:00,w6_c24,least_loaded,1,120,24,120,0,2.63,45.57,522.76,538.1,543.45,"worker-1=48, worker-2=72",least_loaded=120
+2026-12-03T23:22:56+00:00,w6_c24,capacity_aware,1,120,24,120,0,2.62,45.76,519.75,538.64,539.88,"worker-1=20, worker-2=20, worker-3=20, worker-4=20, worker-5=20, worker-6=20",capacity_aware=120
+2026-12-03T23:24:03+00:00,w12_c1,round_robin,1,120,1,120,0,61.29,1.96,510.62,513.32,513.61,"worker-1=10, worker-10=10, worker-11=10, worker-12=10, worker-2=10, worker-3=10, worker-4=10, worker-5=10, worker-6=10, worker-7=10, worker-8=10, worker-9=10",round_robin=120
+2026-12-03T23:25:09+00:00,w12_c1,least_loaded,1,120,1,120,0,61.25,1.96,510.3,513.19,513.84,"worker-1=59, worker-10=44, worker-11=17",least_loaded=120
+2026-12-03T23:26:16+00:00,w12_c1,capacity_aware,1,120,1,120,0,61.25,1.96,510.26,513.41,513.9,"worker-1=10, worker-10=10, worker-11=10, worker-12=10, worker-2=10, worker-3=10, worker-4=10, worker-5=10, worker-6=10, worker-7=10, worker-8=10, worker-9=10",capacity_aware=120
+2026-12-03T23:26:31+00:00,w12_c6,round_robin,1,120,6,120,0,10.41,11.53,519.79,525.36,525.79,"worker-1=10, worker-10=10, worker-11=10, worker-12=10, worker-2=10, worker-3=10, worker-4=10, worker-5=10, worker-6=10, worker-7=10, worker-8=10, worker-9=10",round_robin=120
+2026-12-03T23:26:47+00:00,w12_c6,least_loaded,1,120,6,120,0,10.38,11.56,517.93,523.34,524.86,"worker-1=54, worker-10=48, worker-11=18",least_loaded=120
+2026-12-03T23:27:03+00:00,w12_c6,capacity_aware,1,120,6,120,0,10.41,11.53,520.11,526.33,529.31,"worker-1=10, worker-10=10, worker-11=10, worker-12=10, worker-2=10, worker-3=10, worker-4=10, worker-5=10, worker-6=10, worker-7=10, worker-8=10, worker-9=10",capacity_aware=120
+2026-12-03T23:27:13+00:00,w12_c12,round_robin,1,120,12,120,0,5.19,23.1,517.49,526.22,529.55,"worker-1=10, worker-10=10, worker-11=10, worker-12=10, worker-2=10, worker-3=10, worker-4=10, worker-5=10, worker-6=10, worker-7=10, worker-8=10, worker-9=10",round_robin=120
+2026-12-03T23:27:23+00:00,w12_c12,least_loaded,1,120,12,120,0,5.17,23.21,516.28,524.63,529.0,"worker-1=60, worker-10=24, worker-11=36",least_loaded=120
+2026-12-03T23:27:34+00:00,w12_c12,capacity_aware,1,120,12,120,0,5.2,23.09,517.94,527.15,529.98,"worker-1=10, worker-10=10, worker-11=10, worker-12=10, worker-2=10, worker-3=10, worker-4=10, worker-5=10, worker-6=10, worker-7=10, worker-8=10, worker-9=10",capacity_aware=120
+2026-12-03T23:27:42+00:00,w12_c24,round_robin,1,120,24,120,0,2.65,45.3,527.17,539.93,545.5,"worker-1=10, worker-10=10, worker-11=10, worker-12=10, worker-2=10, worker-3=10, worker-4=10, worker-5=10, worker-6=10, worker-7=10, worker-8=10, worker-9=10",round_robin=120
+2026-12-03T23:27:49+00:00,w12_c24,least_loaded,1,120,24,120,0,2.64,45.4,523.98,541.29,546.7,"worker-1=24, worker-10=24, worker-11=72",least_loaded=120
+2026-12-03T23:27:57+00:00,w12_c24,capacity_aware,1,120,24,120,0,2.63,45.58,523.02,535.93,541.75,"worker-1=10, worker-10=10, worker-11=10, worker-12=10, worker-2=10, worker-3=10, worker-4=10, worker-5=10, worker-6=10, worker-7=10, worker-8=10, worker-9=10",capacity_aware=120

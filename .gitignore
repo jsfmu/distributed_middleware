@@ -60,3 +60,8 @@ data/*.db-shm
 data/*.db-journal
 # graphify knowledge-graph output
 graphify-out/
+
+# Routing sweep: keep only the summary, not the per-run CSVs
+docs/benchmark-results/routing/*
+!docs/benchmark-results/routing/summary.csv
+!docs/benchmark-results/routing/summary_*.csv
