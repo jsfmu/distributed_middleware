@@ -1,4 +1,7 @@
+
+import argparse
 import csv
+import math
 import re
 import statistics
 from collections import defaultdict
@@ -6,129 +9,592 @@ from pathlib import Path
 
 import matplotlib.pyplot as plt
 
+
 ROOT = Path(__file__).resolve().parents[1]
-DATA = ROOT / "docs" / "benchmark-results" / "routing" / "summary.csv"
-OUT = ROOT / "docs" / "figures"
 
-POLICIES = ["round_robin", "least_loaded", "capacity_aware"]
-FIXED_CLIENTS = 12   # used by the throughput-vs-workers chart
-FIXED_WORKERS = 6    # used by the latency and load-distribution charts
+POLICIES = [
+    "round_robin",
+    "least_loaded",
+    "capacity_aware",
+    "power_of_two",
+    "adaptive",
+]
+
+REQUIRED_COLUMNS = {
+    "scenario",
+    "policy",
+    "trial",
+    "requests",
+    "successful",
+    "failed",
+    "throughput_rps",
+    "mean_latency_ms",
+    "p95_latency_ms",
+    "p99_latency_ms",
+    "worker_distribution",
+}
 
 
-def read_rows():
-    with DATA.open(newline="", encoding="utf-8") as f:
-        rows = list(csv.DictReader(f))
-    for r in rows:
-        # scenario looks like "w6_c12" -> 6 workers, 12 clients
-        match = re.fullmatch(r"w(\d+)_c(\d+)", r["scenario"])
-        r["workers"], r["clients"] = int(match[1]), int(match[2])
+# ------------------------------------------------------------
+# CSV loading and validation
+# ------------------------------------------------------------
+
+def load_rows(path):
+    if not path.is_file():
+        raise FileNotFoundError(f"Summary CSV not found: {path}")
+
+    with path.open(newline="", encoding="utf-8") as file:
+        reader = csv.DictReader(file)
+
+        missing = REQUIRED_COLUMNS - set(reader.fieldnames or [])
+        if missing:
+            raise ValueError(
+                f"Missing CSV columns: {sorted(missing)}"
+            )
+
+        raw_rows = list(reader)
+
+    if not raw_rows:
+        raise ValueError("Summary CSV contains no data")
+
+    rows = []
+    seen = set()
+
+    for line_number, raw in enumerate(raw_rows, start=2):
+        try:
+            match = re.fullmatch(
+                r"w(\d+)_c(\d+)",
+                raw["scenario"]
+            )
+
+            if not match:
+                raise ValueError("Invalid scenario format")
+
+            workers = int(match.group(1))
+            clients = int(match.group(2))
+
+            policy = raw["policy"]
+
+            if policy not in POLICIES:
+                # Other policies can be benchmarked separately.
+                continue
+
+            trial = int(raw["trial"])
+            requests = int(raw["requests"])
+            successful = int(raw["successful"])
+            failed = int(raw["failed"])
+
+            if requests <= 0 or workers <= 0 or clients <= 0:
+                raise ValueError("Counts must be positive")
+
+            if trial <= 0:
+                raise ValueError("Trial must be positive")
+
+            if successful < 0 or failed < 0:
+                raise ValueError("Invalid request counts")
+
+            if successful + failed != requests:
+                raise ValueError(
+                    "Successful + failed does not equal requests"
+                )
+
+            key = (workers, clients, policy, trial)
+
+            if key in seen:
+                raise ValueError(
+                    f"Duplicate configuration/trial: {key}"
+                )
+
+            seen.add(key)
+
+            row = {
+                **raw,
+                "workers": workers,
+                "clients": clients,
+                "trial": trial,
+                "requests": requests,
+                "successful": successful,
+                "failed": failed,
+                "failure_rate": 100 * failed / requests,
+            }
+
+            for field in [
+                "throughput_rps",
+                "mean_latency_ms",
+                "p95_latency_ms",
+                "p99_latency_ms",
+            ]:
+                value = raw[field]
+
+                if value == "":
+                    if successful == 0 and field != "throughput_rps":
+                        row[field] = None
+                        continue
+                    raise ValueError(f"Missing value: {field}")
+
+                number = float(value)
+
+                if not math.isfinite(number) or number < 0:
+                    raise ValueError(
+                        f"Invalid numeric value for {field}"
+                    )
+
+                row[field] = number
+
+            rows.append(row)
+
+        except (ValueError, TypeError, KeyError) as exc:
+            raise ValueError(
+                f"Invalid CSV row at line {line_number}: {exc}"
+            ) from exc
+
+    if not rows:
+        raise ValueError("No supported routing-policy rows found")
+
     return rows
 
 
-def series(rows, policy, x_field, y_field, **fixed):
-    """Mean of y_field over trials, for each x value, for one policy."""
+# ------------------------------------------------------------
+# Statistical calculations
+# ------------------------------------------------------------
+
+def mean_and_ci(values):
+    """
+    Return mean and approximate 95% confidence interval
+    using 1.96 * sample standard error.
+
+    For small trial counts, treat this as an approximate
+    variability indicator rather than an exact interval.
+    """
+    if not values:
+        return None, None
+
+    mean = statistics.mean(values)
+
+    if len(values) < 2:
+        return mean, 0.0
+
+    standard_error = (
+        statistics.stdev(values) / math.sqrt(len(values))
+    )
+
+    return mean, 1.96 * standard_error
+
+
+def aggregate(rows, policy, x_field, y_field, **fixed):
     groups = defaultdict(list)
-    for r in rows:
-        if r["policy"] == policy and all(r[k] == v for k, v in fixed.items()):
-            groups[r[x_field]].append(float(r[y_field]))
+
+    for row in rows:
+        if row["policy"] != policy:
+            continue
+
+        if any(row[key] != value for key, value in fixed.items()):
+            continue
+
+        value = row[y_field]
+
+        if value is not None:
+            groups[row[x_field]].append(value)
+
     xs = sorted(groups)
-    return xs, [statistics.mean(groups[x]) for x in xs]
+
+    means = []
+    errors = []
+
+    for x in xs:
+        mean, error = mean_and_ci(groups[x])
+        means.append(mean)
+        errors.append(error)
+
+    return xs, means, errors
 
 
-def save(name, fig):
-    OUT.mkdir(parents=True, exist_ok=True)
+# ------------------------------------------------------------
+# Plot helpers
+# ------------------------------------------------------------
+
+def save(fig, output_dir, name):
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    path = output_dir / name
+
     fig.tight_layout()
-    fig.savefig(OUT / name, dpi=190, bbox_inches="tight")
+    fig.savefig(path, dpi=200, bbox_inches="tight")
     plt.close(fig)
-    print(f"Saved {OUT / name}")
+
+    print(f"[SAVED] {path}")
 
 
 def style(ax, ylabel):
     ax.set_ylabel(ylabel)
-    ax.grid(axis="y", alpha=0.2)
+    ax.grid(axis="y", alpha=0.25)
     ax.set_axisbelow(True)
 
 
-def throughput_vs_workers(rows):
+def plot_metric(
+    rows,
+    output_dir,
+    filename,
+    title,
+    x_field,
+    y_field,
+    xlabel,
+    ylabel,
+    fixed,
+):
     fig, ax = plt.subplots(figsize=(9, 5))
+
+    plotted = False
+
     for policy in POLICIES:
-        xs, ys = series(rows, policy, "workers", "throughput_rps",
-                        clients=FIXED_CLIENTS)
-        ax.plot(xs, ys, marker="o", label=policy)
-    ax.set_xlabel("Workers")
-    ax.set_title(f"Throughput vs. number of workers ({FIXED_CLIENTS} clients)")
-    style(ax, "Throughput (req/s)")
+        xs, means, errors = aggregate(
+            rows,
+            policy,
+            x_field,
+            y_field,
+            **fixed
+        )
+
+        if not xs:
+            continue
+
+        ax.errorbar(
+            xs,
+            means,
+            yerr=errors,
+            marker="o",
+            capsize=4,
+            linewidth=2,
+            label=policy.replace("_", " "),
+        )
+
+        plotted = True
+
+    if not plotted:
+        plt.close(fig)
+        print(f"[SKIPPED] No matching data: {filename}")
+        return
+
+    ax.set_title(title)
+    ax.set_xlabel(xlabel)
+
+    style(ax, ylabel)
     ax.legend()
-    save("routing_throughput_vs_workers.png", fig)
+
+    save(fig, output_dir, filename)
 
 
-def latency_vs_clients(rows):
-    fig, axes = plt.subplots(1, 2, figsize=(12, 5), sharey=True)
-    for ax, field, label in [
-        (axes[0], "p95_latency_ms", "P95"),
-        (axes[1], "p99_latency_ms", "P99"),
-    ]:
-        for policy in POLICIES:
-            xs, ys = series(rows, policy, "clients", field,
-                            workers=FIXED_WORKERS)
-            ax.plot(xs, ys, marker="o", label=policy)
-        ax.set_xlabel("Concurrent clients")
-        ax.set_title(f"{label} latency ({FIXED_WORKERS} workers)")
-        style(ax, "Latency (ms)")
-    axes[0].legend()
-    save("routing_latency_vs_clients.png", fig)
-
+# ------------------------------------------------------------
+# Worker request distribution
+# ------------------------------------------------------------
 
 def parse_distribution(text):
-    # "worker-1=40, worker-2=40" -> {"worker-1": 40, "worker-2": 40}
     counts = {}
+
+    if not text.strip():
+        return counts
+
     for part in text.split(","):
-        if "=" in part:
-            name, count = part.strip().split("=")
-            counts[name] = int(count)
+        if "=" not in part:
+            raise ValueError(
+                f"Invalid worker distribution entry: {part}"
+            )
+
+        name, count = part.strip().split("=", 1)
+
+        if name in counts:
+            raise ValueError(f"Duplicate worker: {name}")
+
+        value = int(count)
+
+        if value < 0:
+            raise ValueError("Negative worker request count")
+
+        counts[name] = value
+
     return counts
 
 
-def load_distribution(rows):
-    workers = [f"worker-{i}" for i in range(1, FIXED_WORKERS + 1)]
+def plot_request_distribution(
+    rows,
+    output_dir,
+    fixed_workers,
+    fixed_clients,
+):
+    workers = [
+        f"worker-{i}"
+        for i in range(1, fixed_workers + 1)
+    ]
+
     width = 0.8 / len(POLICIES)
+
     fig, ax = plt.subplots(figsize=(10, 5))
+    plotted = False
 
-    for i, policy in enumerate(POLICIES):
-        runs = [r for r in rows if r["policy"] == policy
-                and r["workers"] == FIXED_WORKERS
-                and r["clients"] == FIXED_CLIENTS]
-        if not runs:
-            continue
-        # Percent of requests each worker served, averaged over trials
-        shares = [
-            statistics.mean(
-                parse_distribution(r["worker_distribution"]).get(w, 0)
-                / max(1, int(r["successful"])) * 100
-                for r in runs
-            )
-            for w in workers
+    for policy_index, policy in enumerate(POLICIES):
+        trials = [
+            row for row in rows
+            if row["policy"] == policy
+            and row["workers"] == fixed_workers
+            and row["clients"] == fixed_clients
         ]
-        offset = (i - (len(POLICIES) - 1) / 2) * width
-        ax.bar([j + offset for j in range(len(workers))], shares, width,
-               label=policy)
 
-    ax.axhline(100 / FIXED_WORKERS, color="gray", linestyle="--",
-               linewidth=1, label="Even share")
+        if not trials:
+            continue
+
+        shares_by_worker = defaultdict(list)
+
+        for trial in trials:
+            if trial["successful"] == 0:
+                continue
+
+            counts = parse_distribution(
+                trial["worker_distribution"]
+            )
+
+            if sum(counts.values()) != trial["successful"]:
+                raise ValueError(
+                    "Worker distribution does not match "
+                    f"successful requests: {policy}, "
+                    f"trial {trial['trial']}"
+                )
+
+            unexpected = set(counts) - set(workers)
+
+            if unexpected:
+                raise ValueError(
+                    f"Unexpected worker IDs: {unexpected}"
+                )
+
+            for worker in workers:
+                share = (
+                    counts.get(worker, 0)
+                    / trial["successful"]
+                    * 100
+                )
+
+                shares_by_worker[worker].append(share)
+
+        if not shares_by_worker:
+            continue
+
+        means = []
+        errors = []
+
+        for worker in workers:
+            mean, error = mean_and_ci(
+                shares_by_worker[worker]
+            )
+            means.append(mean)
+            errors.append(error)
+
+        offset = (
+            policy_index - (len(POLICIES) - 1) / 2
+        ) * width
+
+        positions = [
+            index + offset
+            for index in range(len(workers))
+        ]
+
+        ax.bar(
+            positions,
+            means,
+            width,
+            yerr=errors,
+            capsize=3,
+            label=policy.replace("_", " "),
+        )
+
+        plotted = True
+
+    if not plotted:
+        plt.close(fig)
+        print("[SKIPPED] No worker distribution data")
+        return
+
+    ax.axhline(
+        100 / fixed_workers,
+        color="gray",
+        linestyle="--",
+        linewidth=1,
+        label="Even distribution",
+    )
+
     ax.set_xticks(range(len(workers)))
     ax.set_xticklabels(workers)
-    ax.set_title(f"Requests per worker ({FIXED_WORKERS} workers, "
-                 f"{FIXED_CLIENTS} clients)")
-    style(ax, "Share of requests (%)")
-    ax.legend()
-    save("routing_load_distribution.png", fig)
 
+    ax.set_title(
+        "Request Distribution by Worker "
+        f"({fixed_workers} workers, {fixed_clients} clients)"
+    )
+
+    style(ax, "Share of successful requests (%)")
+    ax.legend()
+
+    save(
+        fig,
+        output_dir,
+        "routing_request_distribution.png",
+    )
+
+
+# ------------------------------------------------------------
+# Coverage report
+# ------------------------------------------------------------
+
+def report_coverage(rows):
+    print("\n[BENCHMARK COVERAGE]")
+
+    groups = defaultdict(set)
+
+    for row in rows:
+        key = (
+            row["workers"],
+            row["clients"],
+            row["policy"]
+        )
+        groups[key].add(row["trial"])
+
+    trial_counts = [len(trials) for trials in groups.values()]
+
+    print(f"Configurations: {len(groups)}")
+    print(f"Rows: {len(rows)}")
+    print(f"Minimum trials/configuration: {min(trial_counts)}")
+    print(f"Maximum trials/configuration: {max(trial_counts)}")
+
+    if min(trial_counts) != max(trial_counts):
+        print("[WARNING] Unequal trial counts")
+
+    if min(trial_counts) < 3:
+        print(
+            "[WARNING] Fewer than 3 trials for "
+            "at least one configuration"
+        )
+
+
+# ------------------------------------------------------------
+# Main
+# ------------------------------------------------------------
 
 def main():
-    rows = read_rows()
-    throughput_vs_workers(rows)
-    latency_vs_clients(rows)
-    load_distribution(rows)
+    parser = argparse.ArgumentParser(
+        description="Plot middleware routing benchmark results"
+    )
+
+    parser.add_argument(
+        "--input",
+        type=Path,
+        default=(
+            ROOT
+            / "docs"
+            / "benchmark-results"
+            / "routing"
+            / "summary.csv"
+        ),
+        help="Path to benchmark summary.csv",
+    )
+
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=ROOT / "docs" / "figures",
+    )
+
+    parser.add_argument(
+        "--fixed-clients",
+        type=int,
+        default=12,
+    )
+
+    parser.add_argument(
+        "--fixed-workers",
+        type=int,
+        default=6,
+    )
+
+    args = parser.parse_args()
+
+    if args.fixed_workers < 1 or args.fixed_clients < 1:
+        parser.error("Fixed counts must be positive")
+
+    rows = load_rows(args.input)
+    report_coverage(rows)
+
+    # Throughput versus worker count
+    plot_metric(
+        rows,
+        args.output_dir,
+        "routing_throughput_vs_workers.png",
+        f"Throughput vs Workers ({args.fixed_clients} Clients)",
+        "workers",
+        "throughput_rps",
+        "Number of workers",
+        "Successful requests/second",
+        {"clients": args.fixed_clients},
+    )
+
+    # Average latency versus concurrent clients
+    plot_metric(
+        rows,
+        args.output_dir,
+        "routing_mean_latency_vs_clients.png",
+        f"Mean Latency ({args.fixed_workers} Workers)",
+        "clients",
+        "mean_latency_ms",
+        "Concurrent clients",
+        "Mean successful-request latency (ms)",
+        {"workers": args.fixed_workers},
+    )
+
+    # P95 latency versus concurrent clients
+    plot_metric(
+        rows,
+        args.output_dir,
+        "routing_p95_latency_vs_clients.png",
+        f"Mean Per-Trial P95 ({args.fixed_workers} Workers)",
+        "clients",
+        "p95_latency_ms",
+        "Concurrent clients",
+        "Mean per-trial P95 latency (ms)",
+        {"workers": args.fixed_workers},
+    )
+
+    # P99 latency versus concurrent clients
+    plot_metric(
+        rows,
+        args.output_dir,
+        "routing_p99_latency_vs_clients.png",
+        f"Mean Per-Trial P99 ({args.fixed_workers} Workers)",
+        "clients",
+        "p99_latency_ms",
+        "Concurrent clients",
+        "Mean per-trial P99 latency (ms)",
+        {"workers": args.fixed_workers},
+    )
+
+    # Request failure rate
+    plot_metric(
+        rows,
+        args.output_dir,
+        "routing_failure_rate_vs_clients.png",
+        f"Request Failure Rate ({args.fixed_workers} Workers)",
+        "clients",
+        "failure_rate",
+        "Concurrent clients",
+        "Failed requests (%)",
+        {"workers": args.fixed_workers},
+    )
+
+    # Worker request distribution
+    plot_request_distribution(
+        rows,
+        args.output_dir,
+        args.fixed_workers,
+        args.fixed_clients,
+    )
+
+    print("\n[COMPLETE] Performance plots generated")
 
 
 if __name__ == "__main__":
